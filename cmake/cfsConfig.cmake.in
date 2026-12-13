@@ -3,22 +3,15 @@
 include(CMakeFindDependencyMacro)
 
 if(@_CFS_NEEDS_THREADS_DEPENDENCY@)
-    set(_cfs_prev_prefer_pthread_defined FALSE)
-    if(DEFINED THREADS_PREFER_PTHREAD_FLAG)
-        set(_cfs_prev_prefer_pthread_defined TRUE)
-        set(_cfs_prev_prefer_pthread "${THREADS_PREFER_PTHREAD_FLAG}")
+    if(NOT DEFINED THREADS_PREFER_PTHREAD_FLAG)
+        set(THREADS_PREFER_PTHREAD_FLAG ON)
+        set(_cfs_unset_prefer_pthread TRUE)
     endif()
-
-    set(THREADS_PREFER_PTHREAD_FLAG ON)
     find_dependency(Threads)
-
-    if(_cfs_prev_prefer_pthread_defined)
-        set(THREADS_PREFER_PTHREAD_FLAG "${_cfs_prev_prefer_pthread}")
-    else()
+    if(_cfs_unset_prefer_pthread)
         unset(THREADS_PREFER_PTHREAD_FLAG)
+        unset(_cfs_unset_prefer_pthread)
     endif()
-    unset(_cfs_prev_prefer_pthread_defined)
-    unset(_cfs_prev_prefer_pthread)
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/cfs-targets.cmake")

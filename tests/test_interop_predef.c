@@ -36,10 +36,13 @@ typedef enum NO_DISCARD_TYPE cfs_predef_check_enum {
 
 CFS_NO_DISCARD cfs_errc cfs_test_interop_predef(cfs_bool *out_empty) {
   cfs_path p;
+  cfs_errc rc;
   cfs_predef_check_t chk = (out_empty != NULL) ? CFS_PREDEF_OK : CFS_PREDEF_ERR;
   if (chk != CFS_PREDEF_OK) {
     return cfs_errc_invalid_argument;
   }
   cfs_path_init(&p);
-  return cfs_path_is_empty(&p, out_empty);
+  rc = cfs_path_is_empty(&p, out_empty);
+  cfs_path_destroy(&p);
+  return rc;
 }

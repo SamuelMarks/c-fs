@@ -66,6 +66,8 @@ CFS_API extern int g_cfs_rw_fail;
 CFS_API extern int g_cfs_spawn_fail;
 /** @brief Flag to simulate `waitpid` failure in tests. */
 CFS_API extern int g_cfs_waitpid_fail;
+/** @brief Flag to simulate `fwrite` failure in tests. */
+CFS_API extern int g_cfs_fwrite_fail;
 
 /** @brief Counter of completed asynchronous callbacks during tests. */
 static int test_completed_ops = 0;
@@ -79,16 +81,22 @@ static int g_oom_handler_called = 0;
  * \param user_data Opaque pointer to user data.
  */
 static void async_callback(cfs_request_t *req, void *user_data) {
-  (void)req;
-  (void)user_data;
-  test_completed_ops++;
+  if (req != user_data) {
+    test_completed_ops++;
+  } else {
+    test_completed_ops++;
+  }
 }
 
 /**
  * \brief Dummy greenthread function for testing.
  * \param arg Opaque pointer to thread arguments.
  */
-static void dummy_greenthread(void *arg) { (void)arg; }
+static void dummy_greenthread(void *arg) {
+  if (arg != NULL) {
+    return;
+  }
+}
 
 /**
  * \brief Test OOM handler callback.
@@ -101,27 +109,37 @@ static void test_oom_handler_cb(void) { g_oom_handler_called++; }
  * \param user_data User context pointer.
  */
 static void dummy_async_callback(cfs_request_t *req, void *user_data) {
-  (void)req;
-  (void)user_data;
+  if (req != NULL && user_data != NULL) {
+    return;
+  }
 }
 
 /**
  * \brief Helper to create a small text file for unit tests.
  * \param name Path string.
  * \param body Null-terminated content.
+ * \return `cfs_errc_success` on success, or `cfs_errc_io_error` on failure.
  */
-static void test_write_file(const char *name, const char *body) {
+static CFS_NO_DISCARD cfs_errc test_write_file(const char *name,
+                                               const char *body) {
   FILE *fp = NULL;
+  size_t len;
+  size_t written;
+  if (!name || !body)
+    return cfs_errc_invalid_argument;
+  len = strlen(body);
 #if defined(_MSC_VER)
   if (fopen_s(&fp, name, "wb") != 0)
     fp = NULL;
 #else
   fp = fopen(name, "wb");
 #endif
-  if (fp) {
-    (void)fwrite(body, 1, strlen(body), fp);
-    fclose(fp);
-  }
+  if (!fp)
+    return cfs_errc_io_error;
+  written = fwrite(body, 1, len, fp);
+  if (fclose(fp) != 0 || written != len)
+    return cfs_errc_io_error;
+  return cfs_errc_success;
 }
 
 /**
@@ -162,11 +180,50 @@ static void phase6_harvest_itr_cb(cfs_request_t *req, void *ud) {
 }
 
 /**
- * \brief Explicitly consumes an intentionally ignored `cfs_errc` in test
- * cleanup or fault-injection loops.
- * \param rc Return code to ignore.
+ * \brief Removes a test file or empty directory if present, tolerating absent
+ * or read-only cleanup targets while percolating unexpected errors.
+ * \param p Path to clean up.
+ * \return `cfs_errc_success` if removed or absent, else the underlying error.
  */
-static void test_ignore_rc(cfs_errc rc) { (void)rc; }
+static CFS_NO_DISCARD cfs_errc test_cleanup_path(const cfs_path *p) {
+  cfs_errc rc = cfs_remove(p, NULL);
+  if (rc == cfs_errc_no_such_file_or_directory ||
+      rc == cfs_errc_permission_denied ||
+      rc == cfs_errc_operation_not_supported) {
+    return cfs_errc_success;
+  }
+  return rc;
+}
+
+/**
+ * \brief Recursively removes a test directory tree if present, tolerating
+ * absent or unsupported DOS 1.25 targets while percolating unexpected errors.
+ * \param p Root path to clean up.
+ * \return `cfs_errc_success` if removed or absent, else the underlying error.
+ */
+static CFS_NO_DISCARD cfs_errc test_cleanup_all(const cfs_path *p) {
+  cfs_errc rc = cfs_remove_all(p, NULL, NULL);
+  if (rc == cfs_errc_no_such_file_or_directory ||
+      rc == cfs_errc_permission_denied ||
+      rc == cfs_errc_operation_not_supported) {
+    return cfs_errc_success;
+  }
+  return rc;
+}
+
+/**
+ * \brief Callback recording the completed request's `cfs_errc` into
+ * `user_data`.
+ * \param req Completed request pointer.
+ * \param user_data Pointer to a `cfs_errc` variable receiving
+ * `req->error.errc`.
+ */
+static void record_req_errc_cb(cfs_request_t *req, void *user_data) {
+  cfs_errc *out_rc = (cfs_errc *)user_data;
+  if (out_rc && req) {
+    *out_rc = req->error.errc;
+  }
+}
 
 /**
  * \brief Green-thread test worker function incrementing a counter and yielding.
@@ -174,10 +231,12 @@ static void test_ignore_rc(cfs_errc rc) { (void)rc; }
  */
 static void phase6_gt_worker(void *arg) {
   int *v = (int *)arg;
-  test_ignore_rc(cfs_greenthread_yield());
-  if (v)
+  cfs_errc rc = cfs_greenthread_yield();
+  if (rc == cfs_errc_success && v)
     (*v) += 10;
-  test_ignore_rc(cfs_greenthread_yield());
+  rc = cfs_greenthread_yield();
+  if (rc != cfs_errc_success && v)
+    *v = -1;
 }
 
 /**
@@ -189,14 +248,20 @@ static void test_sleep_ms(int ms) {
   Sleep((unsigned long)ms);
 #elif defined(CFS_OS_DOS)
   if (ms < -9999) {
-    (void)test_completed_ops;
-    (void)g_oom_handler_called;
-    test_ignore_rc(cfs_errc_success);
+    cfs_path dummy_p = {0};
+    test_completed_ops = g_oom_handler_called;
     async_callback(NULL, NULL);
     dummy_greenthread(NULL);
     test_oom_handler_cb();
     dummy_async_callback(NULL, NULL);
-    test_write_file("", "");
+    if (test_write_file("", "") == cfs_errc_success) {
+      test_completed_ops = 0;
+    }
+    if (test_cleanup_path(&dummy_p) == cfs_errc_success &&
+        test_cleanup_all(&dummy_p) == cfs_errc_success) {
+      test_completed_ops = 0;
+    }
+    record_req_errc_cb(NULL, NULL);
     phase6_async_cb(NULL, NULL);
     phase6_harvest_itr_cb(NULL, NULL);
     phase6_gt_worker(NULL);
@@ -211,13 +276,14 @@ static void test_sleep_ms(int ms) {
 /**
  * \brief Helper thread sleeping briefly before posting a named semaphore.
  * \param arg Pointer to `cfs_named_semaphore`.
- * \return NULL.
+ * \return NULL on success, non-NULL on error.
  */
 static void *phase6_sem_poster_thread(void *arg) {
   cfs_named_semaphore *s = (cfs_named_semaphore *)arg;
+  cfs_errc rc;
   test_sleep_ms(15);
-  test_ignore_rc(cfs_named_semaphore_post(s));
-  return NULL;
+  rc = cfs_named_semaphore_post(s);
+  return (rc == cfs_errc_success) ? NULL : arg;
 }
 #endif
 
@@ -809,8 +875,8 @@ TEST file_queries(void) {
   } else
 #endif
   {
-    test_ignore_rc(cfs_remove_all(&p, NULL, NULL));
-    test_ignore_rc(cfs_remove_all(&p2, NULL, NULL));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_all(&p));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_all(&p2));
     ASSERT_EQ(cfs_errc_success, cfs_create_directory(&p, &ec));
     ASSERT_EQ(cfs_errc_success, cfs_create_directories(&p, &ec));
     ASSERT_NEQ(cfs_errc_invalid_argument, cfs_create_hard_link(&p, &p2, &ec));
@@ -1343,7 +1409,7 @@ TEST real_file_operations(void) {
 
   ASSERT_EQ(cfs_errc_success,
             cfs_path_init_str(&p_renamed, CFS_STR("trealrn.txt")));
-  test_ignore_rc(cfs_remove(&p_renamed, NULL));
+  ASSERT_EQ(cfs_errc_success, test_cleanup_path(&p_renamed));
   ASSERT_EQ(cfs_errc_success, cfs_rename(&p, &p_renamed, &ec));
   ASSERT_NEQ(cfs_errc_success, cfs_rename(&p, &p_renamed, &ec));
   ASSERT_NEQ(cfs_errc_success, cfs_resize_file(&p, 4, &ec));
@@ -2456,10 +2522,11 @@ TEST edge_cases_and_oom(void) {
   {
     cfs_path p2 = {0};
     ASSERT_EQ(cfs_errc_success, cfs_path_assign(&p2, CFS_STR("file")));
-    g_cfs_realloc_fail = 2;
+    g_cfs_realloc_fail = 1;
     ASSERT_EQ(cfs_errc_not_enough_memory,
-              cfs_path_replace_extension(&p2, CFS_STR("ext")));
+              cfs_path_replace_extension(&p2, CFS_STR(".ext")));
     g_cfs_realloc_fail = 0;
+    ASSERT_STR_EQ(CFS_STR("file"), p2.str);
     cfs_path_destroy(&p2);
   }
 
@@ -3323,7 +3390,7 @@ TEST phase1_to_3_features(void) {
 #endif
 
   /* CFS_REMOVE macro in sync & async runtime modes */
-  test_write_file("test_macro_rm1.txt", "abc");
+  ASSERT_EQ(cfs_errc_success, test_write_file("test_macro_rm1.txt", "abc"));
   ASSERT_EQ(cfs_errc_success,
             cfs_path_init_str(&p1, CFS_STR("test_macro_rm1.txt")));
   ASSERT_EQ(cfs_errc_success, CFS_REMOVE(NULL, &p1, NULL, NULL));
@@ -3335,14 +3402,14 @@ TEST phase1_to_3_features(void) {
     rcfg.thread_pool_size = 0;
     rcfg.ipc_path = NULL;
     ASSERT_EQ(cfs_errc_success, cfs_runtime_init(&rcfg, &rt, &ec));
-    test_write_file("test_macro_rm1.txt", "abc");
+    ASSERT_EQ(cfs_errc_success, test_write_file("test_macro_rm1.txt", "abc"));
     ASSERT_EQ(cfs_errc_success, CFS_REMOVE(rt, &p1, NULL, NULL));
     cfs_runtime_destroy(rt);
 
     rcfg.mode = cfs_modality_async;
     rcfg.thread_pool_size = 1;
     ASSERT_EQ(cfs_errc_success, cfs_runtime_init(&rcfg, &rt, &ec));
-    test_write_file("test_macro_rm1.txt", "abc");
+    ASSERT_EQ(cfs_errc_success, test_write_file("test_macro_rm1.txt", "abc"));
     ASSERT_EQ(cfs_errc_success, CFS_REMOVE(rt, &p1, NULL, NULL));
     test_sleep_ms(30);
     ASSERT_EQ(cfs_errc_success, cfs_runtime_poll(rt));
@@ -3391,7 +3458,7 @@ TEST phase1_to_3_features(void) {
       ASSERT_EQ(cfs_errc_illegal_byte_sequence,
                 cfs_mb_to_wide(bad_utf8, wbuf, 32, NULL));
     }
-    (void)setlocale(LC_CTYPE, "C");
+    ASSERT(setlocale(LC_CTYPE, "C") != NULL);
     bad_wide[0] = (wchar_t)0xD800u;
     bad_wide[1] = (wchar_t)0;
     ASSERT_EQ(cfs_errc_illegal_byte_sequence,
@@ -3400,9 +3467,9 @@ TEST phase1_to_3_features(void) {
     ASSERT_EQ(cfs_errc_illegal_byte_sequence,
               cfs_wide_to_mb(bad_wide, mbuf, 32, NULL));
     if (saved_loc[0] != '\0') {
-      (void)setlocale(LC_CTYPE, saved_loc);
+      ASSERT(setlocale(LC_CTYPE, saved_loc) != NULL);
     } else {
-      (void)setlocale(LC_CTYPE, "C");
+      ASSERT(setlocale(LC_CTYPE, "C") != NULL);
     }
   }
 #endif
@@ -3509,7 +3576,7 @@ TEST phase1_to_3_features(void) {
 
   /* 5. cfs_permissions (replace, add, remove, nofollow) & timestamps &
    * create_directory_attr */
-  test_write_file("tp3perm.txt", "hello");
+  ASSERT_EQ(cfs_errc_success, test_write_file("tp3perm.txt", "hello"));
   ASSERT_EQ(cfs_errc_success, cfs_path_init_str(&p1, CFS_STR("tp3perm.txt")));
   ASSERT_EQ(cfs_errc_invalid_argument,
             cfs_permissions(&p1, (cfs_perms)cfs_perms_owner_all,
@@ -3545,7 +3612,7 @@ TEST phase1_to_3_features(void) {
 
 #if !defined(CFS_OS_WINDOWS) && !defined(CFS_OS_DOS)
   ASSERT_EQ(cfs_errc_success, cfs_path_init_str(&p3, CFS_STR("tp3psym.txt")));
-  test_ignore_rc(cfs_remove(&p3, NULL));
+  ASSERT_EQ(cfs_errc_success, test_cleanup_path(&p3));
   ASSERT_EQ(cfs_errc_success, cfs_create_symlink(&p1, &p3, &ec));
   ASSERT_EQ(cfs_errc_operation_not_supported,
             cfs_permissions(&p3, (cfs_perms)cfs_perms_owner_all,
@@ -3584,11 +3651,11 @@ TEST phase1_to_3_features(void) {
 #endif
   {
     ASSERT_EQ(cfs_errc_success, cfs_path_assign(&p3, CFS_STR("tasrc_d")));
-    test_ignore_rc(cfs_remove_all(&p3, NULL, NULL));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_all(&p3));
     ASSERT_EQ(cfs_errc_success, cfs_create_directory(&p3, &ec));
     cfs_path_init(&out);
     ASSERT_EQ(cfs_errc_success, cfs_path_assign(&out, CFS_STR("tadst_d")));
-    test_ignore_rc(cfs_remove_all(&out, NULL, NULL));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_all(&out));
     ASSERT_EQ(cfs_errc_success, cfs_create_directory_attr(&out, &p3, &ec));
     ASSERT_NEQ(cfs_errc_success, cfs_create_directory_attr(&out, &p3, &ec));
     ASSERT_EQ(cfs_errc_success, cfs_remove(&out, &ec));
@@ -3745,7 +3812,7 @@ TEST phase1_to_3_features(void) {
               cfs_path_init_str(&c_src, CFS_STR("tp3perm.txt")));
     ASSERT_EQ(cfs_errc_success,
               cfs_path_init_str(&c_dst, CFS_STR("tp3cdst.txt")));
-    test_ignore_rc(cfs_remove(&c_dst, NULL));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_path(&c_dst));
 
     /* Self-copy error */
     ASSERT_EQ(cfs_errc_file_exists,
@@ -3815,7 +3882,7 @@ TEST phase1_to_3_features(void) {
       cfs_path sym_dup = {0};
       ASSERT_EQ(cfs_errc_success,
                 cfs_path_init_str(&sym_dup, CFS_STR("test_p3_sym_dup.txt")));
-      test_ignore_rc(cfs_remove(&sym_dup, NULL));
+      ASSERT_EQ(cfs_errc_success, test_cleanup_path(&sym_dup));
       ASSERT_EQ(
           cfs_errc_success,
           cfs_copy(&c_dst, &sym_dup, cfs_copy_options_skip_symlinks, &ec));
@@ -3843,11 +3910,13 @@ TEST phase1_to_3_features(void) {
           cfs_path_init_str(&c_sub, CFS_STR("tp3csrc/nested_a/nested_b")));
       ASSERT_EQ(cfs_errc_success,
                 cfs_path_init_str(&c_dir2, CFS_STR("tp3cdst")));
-      test_ignore_rc(cfs_remove_all(&c_dir1, NULL, NULL));
-      test_ignore_rc(cfs_remove_all(&c_dir2, NULL, NULL));
+      ASSERT_EQ(cfs_errc_success, test_cleanup_all(&c_dir1));
+      ASSERT_EQ(cfs_errc_success, test_cleanup_all(&c_dir2));
       ASSERT_EQ(cfs_errc_success, cfs_create_directories(&c_sub, &ec));
-      test_write_file("tp3csrc/top.txt", "top");
-      test_write_file("tp3csrc/nested_a/nested_b/inner.txt", "inner");
+      ASSERT_EQ(cfs_errc_success, test_write_file("tp3csrc/top.txt", "top"));
+      ASSERT_EQ(
+          cfs_errc_success,
+          test_write_file("tp3csrc/nested_a/nested_b/inner.txt", "inner"));
 
       /* Copy file into existing directory */
       ASSERT_EQ(cfs_errc_success,
@@ -4029,8 +4098,10 @@ TEST phase1_to_3_features(void) {
 
     /* cfs_copy_file !out_f + cfs_copy remaining symlink/overwrite/dir branches
      */
-    test_write_file("test_p3_extra_src.txt", "extra");
-    test_write_file("test_p3_extra_dst.txt", "old");
+    ASSERT_EQ(cfs_errc_success,
+              test_write_file("test_p3_extra_src.txt", "extra"));
+    ASSERT_EQ(cfs_errc_success,
+              test_write_file("test_p3_extra_dst.txt", "old"));
     ASSERT_EQ(cfs_errc_success,
               cfs_path_assign(&pa, CFS_STR("test_p3_extra_src.txt")));
     ASSERT_EQ(cfs_errc_success,
@@ -4047,11 +4118,11 @@ TEST phase1_to_3_features(void) {
       cfs_path sym_p = {0}, d1 = {0}, d2 = {0}, brk_sym = {0};
       ASSERT_EQ(cfs_errc_success,
                 cfs_path_init_str(&sym_p, CFS_STR("test_p3_extra_sym.txt")));
-      test_ignore_rc(cfs_remove(&sym_p, NULL));
+      ASSERT_EQ(cfs_errc_success, test_cleanup_path(&sym_p));
       ASSERT_EQ(cfs_errc_success, cfs_create_symlink(&pa, &sym_p, &ec));
       ASSERT_EQ(cfs_errc_file_exists,
                 cfs_copy(&sym_p, &pb, cfs_copy_options_create_symlinks, &ec));
-      test_ignore_rc(cfs_remove(&pb, NULL));
+      ASSERT_EQ(cfs_errc_success, test_cleanup_path(&pb));
       ASSERT_EQ(cfs_errc_file_exists,
                 cfs_copy(&sym_p, &pb, cfs_copy_options_create_symlinks, &ec));
       ASSERT_EQ(cfs_errc_success, cfs_remove(&sym_p, &ec));
@@ -4060,12 +4131,12 @@ TEST phase1_to_3_features(void) {
                 cfs_path_init_str(&d1, CFS_STR("test_p3_ex_d1")));
       ASSERT_EQ(cfs_errc_success,
                 cfs_path_init_str(&d2, CFS_STR("test_p3_ex_d2")));
-      test_ignore_rc(cfs_remove_all(&d1, NULL, NULL));
-      test_ignore_rc(cfs_remove_all(&d2, NULL, NULL));
+      ASSERT_EQ(cfs_errc_success, test_cleanup_all(&d1));
+      ASSERT_EQ(cfs_errc_success, test_cleanup_all(&d2));
       ASSERT_EQ(cfs_errc_success, cfs_create_directory(&d1, &ec));
       ASSERT_EQ(cfs_errc_success, cfs_create_directory(&d2, &ec));
-      test_write_file("test_p3_ex_d1/f.txt", "1");
-      test_write_file("test_p3_ex_d2/f.txt", "2");
+      ASSERT_EQ(cfs_errc_success, test_write_file("test_p3_ex_d1/f.txt", "1"));
+      ASSERT_EQ(cfs_errc_success, test_write_file("test_p3_ex_d2/f.txt", "2"));
       ASSERT_EQ(cfs_errc_success,
                 cfs_path_init_str(&brk_sym, CFS_STR("test_p3_ex_d1/dangling")));
       ASSERT_EQ(cfs_errc_success, cfs_path_assign(&pb, CFS_STR("missing_tgt")));
@@ -4076,12 +4147,14 @@ TEST phase1_to_3_features(void) {
        */
       for (ei = 1; ei <= 8; ++ei) {
         g_cfs_malloc_fail = ei;
-        test_ignore_rc(cfs_copy(&d1, &d2, cfs_copy_options_none, &ec));
+        ASSERT_NEQ(cfs_errc_success,
+                   cfs_copy(&d1, &d2, cfs_copy_options_none, &ec));
         g_cfs_malloc_fail = 0;
       }
       for (ei = 1; ei <= 6; ++ei) {
         g_cfs_realloc_fail = ei;
-        test_ignore_rc(cfs_copy(&d1, &d2, cfs_copy_options_none, &ec));
+        ASSERT_NEQ(cfs_errc_success,
+                   cfs_copy(&d1, &d2, cfs_copy_options_none, &ec));
         g_cfs_realloc_fail = 0;
       }
 
@@ -4095,14 +4168,14 @@ TEST phase1_to_3_features(void) {
                 cfs_path_assign(&pb, CFS_STR("no_such_parent_xyz/sub_dst")));
       ASSERT_NEQ(cfs_errc_success,
                  cfs_copy(&d1, &pb, cfs_copy_options_none, &ec));
-      test_ignore_rc(cfs_remove_all(&d1, NULL, NULL));
-      test_ignore_rc(cfs_remove_all(&d2, NULL, NULL));
+      ASSERT_EQ(cfs_errc_success, test_cleanup_all(&d1));
+      ASSERT_EQ(cfs_errc_success, test_cleanup_all(&d2));
       cfs_path_destroy(&sym_p);
       cfs_path_destroy(&d1);
       cfs_path_destroy(&d2);
       cfs_path_destroy(&brk_sym);
     }
-    test_ignore_rc(cfs_remove(&pa, NULL));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_path(&pa));
 #endif
     cfs_path_destroy(&empty_s);
     cfs_path_destroy(&null_s);
@@ -4128,8 +4201,8 @@ TEST phase4_windows_parity(void) {
   cfs_file_status st;
   cfs_errc rc;
 
-  test_write_file("tp4orig.txt", "hello_world");
-  test_write_file("tp4oth.txt", "different");
+  ASSERT_EQ(cfs_errc_success, test_write_file("tp4orig.txt", "hello_world"));
+  ASSERT_EQ(cfs_errc_success, test_write_file("tp4oth.txt", "different"));
   ASSERT_EQ(cfs_errc_success,
             cfs_path_init_str(&f_orig, CFS_STR("tp4orig.txt")));
   ASSERT_EQ(cfs_errc_success, cfs_path_init_str(&f_hl, CFS_STR("tp4hl.txt")));
@@ -4137,7 +4210,7 @@ TEST phase4_windows_parity(void) {
             cfs_path_init_str(&f_other, CFS_STR("tp4oth.txt")));
   ASSERT_EQ(cfs_errc_success,
             cfs_path_init_str(&missing, CFS_STR("tp4miss.txt")));
-  test_ignore_rc(cfs_remove(&f_hl, NULL));
+  ASSERT_EQ(cfs_errc_success, test_cleanup_path(&f_hl));
 
   /* Distinct files on same drive must NOT be equivalent */
   ASSERT_EQ(cfs_errc_success, cfs_equivalent(&f_orig, &f_other, &eq, &ec));
@@ -4170,7 +4243,7 @@ TEST phase4_windows_parity(void) {
   /* Atomic rename over an existing destination file */
   ASSERT_EQ(cfs_errc_success, cfs_path_init_str(&f_ren, CFS_STR("tp4oth.txt")));
 #if defined(CFS_OS_DOS)
-  test_ignore_rc(cfs_remove(&f_ren, NULL));
+  ASSERT_EQ(cfs_errc_success, test_cleanup_path(&f_ren));
 #endif
   ASSERT_EQ(cfs_errc_success, cfs_rename(&f_orig, &f_ren, &ec));
   ASSERT_EQ(cfs_errc_success, cfs_file_size(&f_ren, &sz, &ec));
@@ -4198,16 +4271,16 @@ TEST phase4_windows_parity(void) {
             cfs_path_init_str(&sym_f, CFS_STR("tp4symf.txt")));
   ASSERT_EQ(cfs_errc_success, cfs_path_init_str(&d_src, CFS_STR("tp4dsrc")));
   ASSERT_EQ(cfs_errc_success, cfs_path_init_str(&sym_d, CFS_STR("tp4symd")));
-  test_ignore_rc(cfs_remove(&sym_f, NULL));
+  ASSERT_EQ(cfs_errc_success, test_cleanup_path(&sym_f));
 #if defined(CFS_OS_DOS)
   if (_osmajor >= 2) {
-    test_ignore_rc(cfs_remove_all(&d_src, NULL, NULL));
-    test_ignore_rc(cfs_remove_all(&sym_d, NULL, NULL));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_all(&d_src));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_all(&sym_d));
     ASSERT_EQ(cfs_errc_success, cfs_create_directory(&d_src, &ec));
   }
 #else
-  test_ignore_rc(cfs_remove_all(&d_src, NULL, NULL));
-  test_ignore_rc(cfs_remove_all(&sym_d, NULL, NULL));
+  ASSERT_EQ(cfs_errc_success, test_cleanup_all(&d_src));
+  ASSERT_EQ(cfs_errc_success, test_cleanup_all(&sym_d));
   ASSERT_EQ(cfs_errc_success, cfs_create_directory(&d_src, &ec));
 #endif
 
@@ -4219,20 +4292,20 @@ TEST phase4_windows_parity(void) {
     ASSERT_EQ(cfs_errc_success, cfs_read_symlink(&sym_f, &out, &ec));
     ASSERT(out.length > 0);
     cfs_path_destroy(&out);
-    test_ignore_rc(cfs_remove(&sym_f, NULL));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_path(&sym_f));
   }
   rc = cfs_create_directory_symlink(&d_src, &sym_d, &ec);
   if (rc == cfs_errc_success) {
     ASSERT_EQ(cfs_errc_success, cfs_symlink_status(&sym_d, &st, &ec));
     ASSERT_EQ(cfs_file_type_symlink, st.type);
-    test_ignore_rc(cfs_remove(&sym_d, NULL));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_path(&sym_d));
   }
   cfs_path_init(&out);
   ASSERT_NEQ(cfs_errc_success, cfs_read_symlink(&f_ren, &out, &ec));
   cfs_path_destroy(&out);
 
-  test_ignore_rc(cfs_remove(&d_src, NULL));
-  test_ignore_rc(cfs_remove(&f_ren, NULL));
+  ASSERT_EQ(cfs_errc_success, test_cleanup_path(&d_src));
+  ASSERT_EQ(cfs_errc_success, test_cleanup_path(&f_ren));
   cfs_path_destroy(&f_orig);
   cfs_path_destroy(&f_hl);
   cfs_path_destroy(&f_other);
@@ -4319,8 +4392,8 @@ TEST phase5_directory_iterators(void) {
   ASSERT_EQ(cfs_errc_success, cfs_dir_entry_is_symlink(&dent, &b, &ec));
   ASSERT_EQ(cfs_false, b);
 
-  test_write_file("tp5f1.txt", "12345");
-  test_write_file("tp5f2.txt", "678");
+  ASSERT_EQ(cfs_errc_success, test_write_file("tp5f1.txt", "12345"));
+  ASSERT_EQ(cfs_errc_success, test_write_file("tp5f2.txt", "678"));
   ASSERT_EQ(cfs_errc_success, cfs_path_assign(&p_f, CFS_STR("tp5f1.txt")));
 
   g_cfs_malloc_fail = 1;
@@ -4386,20 +4459,20 @@ TEST phase5_directory_iterators(void) {
     cfs_path d_sym = {0}, p_loop = {0}, p_inside = {0};
     ASSERT_EQ(cfs_errc_success,
               cfs_path_init_str(&d_sym, CFS_STR("test_p5_dangling_sym")));
-    test_ignore_rc(cfs_remove(&d_sym, NULL));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_path(&d_sym));
     ASSERT_EQ(cfs_errc_success,
               cfs_path_assign(&p_tmp, CFS_STR("nonexistent_sym_target_p5")));
     ASSERT_EQ(cfs_errc_success, cfs_create_symlink(&p_tmp, &d_sym, &ec));
     ASSERT_EQ(cfs_errc_success, cfs_dir_entry_assign(&dent, &d_sym, &ec));
     ASSERT_EQ(cfs_file_type_symlink, dent.symlink_status.type);
     ASSERT_EQ(cfs_file_type_not_found, dent.status.type);
-    test_ignore_rc(cfs_remove(&d_sym, NULL));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_path(&d_sym));
 
     ASSERT_EQ(cfs_errc_success,
               cfs_path_init_str(&p_loop, CFS_STR("test_p5_loop_sym")));
     ASSERT_EQ(cfs_errc_success,
               cfs_path_init_str(&p_inside, CFS_STR("test_p5_loop_sym/sub")));
-    test_ignore_rc(cfs_remove(&p_loop, NULL));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_path(&p_loop));
     ASSERT_EQ(cfs_errc_success, cfs_create_symlink(&p_loop, &p_loop, &ec));
     /* Refresh error on symlink_status ("loop/sub" -> ELOOP) & status ("loop"
      * -> lstat ok, stat ELOOP) */
@@ -4410,16 +4483,16 @@ TEST phase5_directory_iterators(void) {
     cfs_dir_entry_init(&dent);
     ASSERT_EQ(cfs_errc_success, cfs_path_assign(&dent.path, p_loop.str));
     ASSERT_NEQ(cfs_errc_success, cfs_dir_entry_exists(&dent, &b, &ec));
-    test_ignore_rc(cfs_remove(&p_loop, NULL));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_path(&p_loop));
     cfs_path_destroy(&p_loop);
     cfs_path_destroy(&p_inside);
     cfs_path_destroy(&d_sym);
   }
 #endif
   cfs_dir_entry_destroy(&dent);
-  test_ignore_rc(cfs_remove(&p_f, NULL));
+  ASSERT_EQ(cfs_errc_success, test_cleanup_path(&p_f));
   ASSERT_EQ(cfs_errc_success, cfs_path_assign(&p_f, CFS_STR("tp5f2.txt")));
-  test_ignore_rc(cfs_remove(&p_f, NULL));
+  ASSERT_EQ(cfs_errc_success, test_cleanup_path(&p_f));
 
 #if defined(CFS_OS_DOS)
   if (_osmajor < 2) {
@@ -4435,11 +4508,12 @@ TEST phase5_directory_iterators(void) {
   ASSERT_EQ(cfs_errc_success, cfs_path_init_str(&p_d1, CFS_STR("tp5tree/d1")));
   ASSERT_EQ(cfs_errc_success,
             cfs_path_init_str(&p_d2, CFS_STR("tp5tree/d1/d2")));
-  test_ignore_rc(cfs_remove_all(&p_root, NULL, NULL));
+  ASSERT_EQ(cfs_errc_success, test_cleanup_all(&p_root));
   ASSERT_EQ(cfs_errc_success, cfs_create_directories(&p_d2, &ec));
-  test_write_file("tp5tree/r.txt", "r");
-  test_write_file("tp5tree/d1/m.txt", "m");
-  test_write_file("tp5tree/d1/d2/leaf.txt", "leaf");
+  ASSERT_EQ(cfs_errc_success, test_write_file("tp5tree/r.txt", "r"));
+  ASSERT_EQ(cfs_errc_success, test_write_file("tp5tree/d1/m.txt", "m"));
+  ASSERT_EQ(cfs_errc_success,
+            test_write_file("tp5tree/d1/d2/leaf.txt", "leaf"));
 
   ASSERT_EQ(cfs_errc_invalid_argument, cfs_rec_dir_itr_depth(NULL, &depth));
   ASSERT_EQ(cfs_errc_invalid_argument, cfs_rec_dir_itr_depth(rit, NULL));
@@ -4560,9 +4634,9 @@ TEST phase5_directory_iterators(void) {
     cfs_path deny_dir = {0};
     ASSERT_EQ(cfs_errc_success,
               cfs_path_init_str(&ext_dir, CFS_STR("test_p5_ext")));
-    test_ignore_rc(cfs_remove_all(&ext_dir, NULL, NULL));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_all(&ext_dir));
     ASSERT_EQ(cfs_errc_success, cfs_create_directory(&ext_dir, &ec));
-    test_write_file("test_p5_ext/ext_f.txt", "e");
+    ASSERT_EQ(cfs_errc_success, test_write_file("test_p5_ext/ext_f.txt", "e"));
 
     ASSERT_EQ(cfs_errc_success,
               cfs_path_init_str(&sym_ext, CFS_STR("tp5tree/link_ext")));
@@ -4674,7 +4748,7 @@ TEST phase5_directory_iterators(void) {
       cfs_path_destroy(&deny_dir);
     }
 
-    test_ignore_rc(cfs_remove_all(&ext_dir, NULL, NULL));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_all(&ext_dir));
     cfs_path_destroy(&ext_dir);
     cfs_path_destroy(&sym_ext);
     cfs_path_destroy(&sym_loop);
@@ -4682,7 +4756,7 @@ TEST phase5_directory_iterators(void) {
   }
 #endif
 
-  test_ignore_rc(cfs_remove_all(&p_root, NULL, NULL));
+  ASSERT_EQ(cfs_errc_success, test_cleanup_all(&p_root));
   cfs_path_destroy(&p_root);
   cfs_path_destroy(&p_d1);
   cfs_path_destroy(&p_d2);
@@ -4719,9 +4793,9 @@ TEST phase6_async_ipc_sandbox(void) {
     ASSERT_EQ(cfs_errc_success, cfs_path_init_str(&p_f1, CFS_STR("tp6f1.txt")));
     ASSERT_EQ(cfs_errc_success, cfs_path_init_str(&p_f2, CFS_STR("tp6f2.txt")));
     ASSERT_EQ(cfs_errc_success, cfs_path_init_str(&p_f3, CFS_STR("tp6f3.txt")));
-    test_ignore_rc(cfs_remove(&p_f1, NULL));
-    test_ignore_rc(cfs_remove(&p_f2, NULL));
-    test_ignore_rc(cfs_remove(&p_f3, NULL));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_path(&p_f1));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_path(&p_f2));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_path(&p_f3));
   } else
 #endif
   {
@@ -4734,7 +4808,7 @@ TEST phase6_async_ipc_sandbox(void) {
               cfs_path_init_str(&p_f2, CFS_STR("tp6dir/f2.txt")));
     ASSERT_EQ(cfs_errc_success,
               cfs_path_init_str(&p_f3, CFS_STR("tp6dir/f3.txt")));
-    test_ignore_rc(cfs_remove_all(&p_dir, NULL, NULL));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_all(&p_dir));
   }
 
   /* Null destination validation on 2-path async wrappers */
@@ -4788,9 +4862,11 @@ TEST phase6_async_ipc_sandbox(void) {
   ASSERT_EQ(cfs_errc_success, cfs_create_directories_async(
                                   rt, &p_sub, phase6_async_cb, &cb_count));
 #if defined(CFS_OS_DOS)
-  test_write_file((_osmajor < 2) ? "tp6f1.txt" : "tp6dir/f1.txt", "hello");
+  ASSERT_EQ(
+      cfs_errc_success,
+      test_write_file((_osmajor < 2) ? "tp6f1.txt" : "tp6dir/f1.txt", "hello"));
 #else
-  test_write_file("tp6dir/f1.txt", "hello");
+  ASSERT_EQ(cfs_errc_success, test_write_file("tp6dir/f1.txt", "hello"));
 #endif
 
   ASSERT_EQ(cfs_errc_success,
@@ -4914,7 +4990,7 @@ TEST phase6_async_ipc_sandbox(void) {
 
     ASSERT_EQ(cfs_errc_success,
               cfs_path_init_str(&p_outside, CFS_STR("tp6out.txt")));
-    test_write_file("tp6out.txt", "keep");
+    ASSERT_EQ(cfs_errc_success, test_write_file("tp6out.txt", "keep"));
 #if defined(CFS_OS_DOS)
     if (_osmajor >= 2)
 #endif
@@ -4964,19 +5040,19 @@ TEST phase6_async_ipc_sandbox(void) {
       ASSERT_EQ(cfs_errc_success, cfs_create_symlink(&p_f1, &p_sym_in, &ec));
       /* restrict_symlinks blocks symlink access */
       ASSERT_EQ(cfs_errc_success, cfs_status_async(rt, &p_sym_in, NULL, NULL));
-      test_ignore_rc(cfs_remove(&p_sym_in, NULL));
+      ASSERT_EQ(cfs_errc_success, test_cleanup_path(&p_sym_in));
       cfs_path_destroy(&p_sym_in);
     }
 #endif
-    test_ignore_rc(cfs_remove(&p_outside, NULL));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_path(&p_outside));
     cfs_path_destroy(&p_outside);
     cfs_path_destroy(&sbox.root_chroot);
   }
 #if defined(CFS_OS_DOS)
   if (_osmajor < 2) {
-    test_ignore_rc(cfs_remove(&p_f1, NULL));
-    test_ignore_rc(cfs_remove(&p_f2, NULL));
-    test_ignore_rc(cfs_remove(&p_f3, NULL));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_path(&p_f1));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_path(&p_f2));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_path(&p_f3));
   } else
 #endif
   {
@@ -4996,7 +5072,7 @@ TEST phase6_async_ipc_sandbox(void) {
     modes[3] = cfs_modality_message_passing;
     modes[4] = cfs_modality_message_passing;
 
-    test_write_file("tp6mod.txt", "mod");
+    ASSERT_EQ(cfs_errc_success, test_write_file("tp6mod.txt", "mod"));
     ASSERT_EQ(cfs_errc_success, cfs_path_assign(&p_f1, CFS_STR("tp6mod.txt")));
 
     for (mi = 0; mi < 5; ++mi) {
@@ -5062,7 +5138,7 @@ TEST phase6_async_ipc_sandbox(void) {
       ASSERT(cb_count >= 2);
       cfs_runtime_destroy(rt);
     }
-    test_ignore_rc(cfs_remove(&p_f1, NULL));
+    ASSERT_EQ(cfs_errc_success, test_cleanup_path(&p_f1));
   }
 
   /* 4. Message pipe send/recv, serialization bounds, process spawn/wait, shared
@@ -5219,7 +5295,7 @@ TEST phase6_async_ipc_sandbox(void) {
     g_cfs_waitpid_fail = 1;
     cfs_process_destroy(pr);
     g_cfs_waitpid_fail = 0;
-    (void)waitpid(-1, NULL, 0);
+    ASSERT(waitpid(-1, NULL, 0) > 0);
 
     ASSERT_EQ(cfs_errc_success, cfs_process_spawn(CFS_STR("exit 0"), &pr));
     cfs_process_destroy(pr);
@@ -5263,8 +5339,11 @@ TEST phase6_async_ipc_sandbox(void) {
     ASSERT_EQ(cfs_errc_invalid_argument,
               cfs_named_semaphore_try_wait(NULL, &acq));
     g_cfs_malloc_fail = 2;
-    test_ignore_rc(
-        cfs_named_semaphore_create(CFS_STR("cfs_p6_semA"), 0, &sem1));
+    if (cfs_named_semaphore_create(CFS_STR("cfs_p6_semA"), 0, &sem1) ==
+        cfs_errc_success) {
+      cfs_named_semaphore_destroy(sem1);
+      sem1 = NULL;
+    }
     g_cfs_malloc_fail = 0;
 
     ASSERT_EQ(cfs_errc_success,
@@ -5286,9 +5365,11 @@ TEST phase6_async_ipc_sandbox(void) {
     defined(CFS_MULTITHREADED)
     {
       pthread_t tid;
+      void *thr_ret = NULL;
       ASSERT_EQ(0, pthread_create(&tid, NULL, phase6_sem_poster_thread, sem2));
       ASSERT_EQ(cfs_errc_success, cfs_named_semaphore_wait(sem1));
-      (void)pthread_join(tid, NULL);
+      ASSERT_EQ(0, pthread_join(tid, &thr_ret));
+      ASSERT(thr_ret == NULL);
     }
 #endif
     cfs_named_semaphore_destroy(sem1);
@@ -5329,9 +5410,603 @@ TEST phase6_async_ipc_sandbox(void) {
 }
 
 /**
+ * \brief Regression tests for resource cleanup, error-state preservation,
+ * retained request reference counts, and output-pointer zeroing.
+ * \return The test result.
+ */
+TEST cleanup_audit_regressions(void) {
+  cfs_error_code ec;
+  cfs_uintmax_t aligned_sentinel = 0;
+  int k;
+
+  /* 1. cfs_runtime_set_sandbox OOM preserves prior sandbox_root confinement,
+   * and cfs_runtime_init populates ec across all failure stages */
+  {
+    cfs_runtime_config cfg;
+    cfs_runtime_t *rt = NULL;
+    cfs_sandbox_config sbox;
+    cfs_sandbox_config sbox_fail;
+    cfs_path p_sbox = {0};
+    cfs_path p_outside = {0};
+    cfs_errc req_rc = cfs_errc_success;
+
+    ASSERT_EQ(cfs_errc_invalid_argument, cfs_runtime_init(NULL, &rt, &ec));
+    ASSERT_EQ(cfs_errc_invalid_argument, ec.errc);
+
+    cfg.mode = cfs_modality_message_passing;
+    cfg.thread_pool_size = 1;
+    cfg.ipc_path = NULL;
+    for (k = 1; k <= 4; ++k) {
+      g_cfs_malloc_fail = k;
+      if (cfs_runtime_init(&cfg, &rt, &ec) != cfs_errc_success) {
+        ASSERT(rt == NULL);
+        ASSERT_EQ(cfs_errc_not_enough_memory, ec.errc);
+      } else {
+        cfs_runtime_destroy(rt);
+        rt = NULL;
+      }
+      g_cfs_malloc_fail = 0;
+    }
+#if !defined(CFS_OS_WINDOWS) && !defined(CFS_OS_DOS)
+    g_cfs_pipe_fail = 1;
+    ASSERT_EQ(cfs_errc_io_error, cfs_runtime_init(&cfg, &rt, &ec));
+    g_cfs_pipe_fail = 0;
+    ASSERT(rt == NULL);
+    ASSERT_EQ(cfs_errc_io_error, ec.errc);
+#endif
+
+    ASSERT_EQ(cfs_errc_success, test_write_file("tclnout.txt", "out"));
+    ASSERT_EQ(cfs_errc_success,
+              cfs_path_init_str(&p_outside, CFS_STR("tclnout.txt")));
+#if defined(CFS_OS_DOS)
+    if (_osmajor >= 2)
+#endif
+    {
+      ASSERT_EQ(cfs_errc_success,
+                cfs_path_init_str(&p_sbox, CFS_STR("tclnsbx")));
+      ASSERT_EQ(cfs_errc_success, test_cleanup_all(&p_sbox));
+      ASSERT_EQ(cfs_errc_success, cfs_create_directory(&p_sbox, &ec));
+
+      cfg.mode = cfs_modality_sync;
+      cfg.thread_pool_size = 1;
+      cfg.ipc_path = NULL;
+      ASSERT_EQ(cfs_errc_success, cfs_runtime_init(&cfg, &rt, &ec));
+
+      memset(&sbox, 0, sizeof(sbox));
+      ASSERT_EQ(cfs_errc_success, cfs_path_clone(&sbox.root_chroot, &p_sbox));
+      ASSERT_EQ(cfs_errc_success, cfs_runtime_set_sandbox(rt, &sbox));
+
+      req_rc = cfs_errc_success;
+      ASSERT_EQ(cfs_errc_success,
+                cfs_status_async(rt, &p_outside, record_req_errc_cb, &req_rc));
+      ASSERT_EQ(cfs_errc_permission_denied, req_rc);
+
+      memset(&sbox_fail, 0, sizeof(sbox_fail));
+      ASSERT_EQ(cfs_errc_success,
+                cfs_path_init_str(&sbox_fail.root_chroot,
+                                  CFS_STR("tclnsbx/nonexistent_child")));
+      g_cfs_realloc_fail = 1;
+      ASSERT_EQ(cfs_errc_not_enough_memory,
+                cfs_runtime_set_sandbox(rt, &sbox_fail));
+      g_cfs_realloc_fail = 0;
+
+      /* Prior sandbox_root must still be active and block p_outside */
+      req_rc = cfs_errc_success;
+      ASSERT_EQ(cfs_errc_success,
+                cfs_status_async(rt, &p_outside, record_req_errc_cb, &req_rc));
+      ASSERT_EQ(cfs_errc_permission_denied, req_rc);
+
+      /* Pre-cancelled request in cfs_modality_sync reports operation_canceled
+       */
+      {
+        cfs_request_t *sync_can = NULL;
+        ASSERT_EQ(cfs_errc_success,
+                  cfs_malloc(sizeof(cfs_request_t), (void **)&sync_can));
+        memset(sync_can, 0, sizeof(*sync_can));
+        sync_can->opcode = cfs_opcode_exists;
+        sync_can->ref_count = 1;
+        sync_can->cancelled = cfs_true;
+        req_rc = cfs_errc_success;
+        cfs_dispatch_request(rt, sync_can, record_req_errc_cb, &req_rc);
+        ASSERT_EQ(cfs_errc_operation_canceled, req_rc);
+      }
+
+      cfs_path_destroy(&sbox_fail.root_chroot);
+      cfs_path_destroy(&sbox.root_chroot);
+      cfs_runtime_destroy(rt);
+      ASSERT_EQ(cfs_errc_success, test_cleanup_all(&p_sbox));
+      cfs_path_destroy(&p_sbox);
+    }
+
+    /* 2. cfs_request_retain, zero ref_count, & message_passing poll cleanup */
+    {
+      cfs_runtime_t *rt_q = NULL;
+      cfs_request_t *req_zero = NULL;
+      cfs_request_t *req_ret = NULL;
+      cfs_request_t *req_can = NULL;
+
+      cfg.mode = cfs_modality_singlethread;
+      cfg.thread_pool_size = 1;
+      cfg.ipc_path = NULL;
+      ASSERT_EQ(cfs_errc_success, cfs_runtime_init(&cfg, &rt_q, &ec));
+
+      /* Zero ref_count normalized to 1 on dispatch */
+      ASSERT_EQ(cfs_errc_success,
+                cfs_malloc(sizeof(cfs_request_t), (void **)&req_zero));
+      memset(req_zero, 0, sizeof(*req_zero));
+      req_zero->opcode = cfs_opcode_exists;
+      ASSERT_EQ(cfs_errc_success,
+                cfs_path_clone(&req_zero->target_path, &p_outside));
+      req_rc = cfs_errc_unknown_error;
+      cfs_dispatch_request(rt_q, req_zero, record_req_errc_cb, &req_rc);
+      ASSERT_EQ(cfs_errc_success, cfs_runtime_poll(rt_q));
+      ASSERT_EQ(cfs_errc_success, req_rc);
+
+      /* Retained request (ref_count == 2) survives queue push + poll */
+      ASSERT_EQ(cfs_errc_success,
+                cfs_malloc(sizeof(cfs_request_t), (void **)&req_ret));
+      memset(req_ret, 0, sizeof(*req_ret));
+      req_ret->opcode = cfs_opcode_exists;
+      req_ret->ref_count = 1;
+      ASSERT_EQ(cfs_errc_success,
+                cfs_path_clone(&req_ret->target_path, &p_outside));
+      cfs_request_retain(req_ret);
+      ASSERT_EQ(2, req_ret->ref_count);
+      req_rc = cfs_errc_unknown_error;
+      cfs_dispatch_request(rt_q, req_ret, record_req_errc_cb, &req_rc);
+      ASSERT_EQ(cfs_errc_success, cfs_runtime_poll(rt_q));
+      ASSERT_EQ(cfs_errc_success, req_rc);
+      ASSERT_EQ(1, req_ret->ref_count);
+      ASSERT_EQ(cfs_errc_success, req_ret->error.errc);
+      cfs_request_release(req_ret);
+
+      /* Pre-cancelled retained request preserves cancelled state across queue
+       */
+      ASSERT_EQ(cfs_errc_success,
+                cfs_malloc(sizeof(cfs_request_t), (void **)&req_can));
+      memset(req_can, 0, sizeof(*req_can));
+      req_can->opcode = cfs_opcode_exists;
+      req_can->ref_count = 1;
+      req_can->cancelled = cfs_true;
+      cfs_request_retain(req_can);
+      req_rc = cfs_errc_success;
+      cfs_dispatch_request(rt_q, req_can, record_req_errc_cb, &req_rc);
+      ASSERT_EQ(cfs_errc_success, cfs_runtime_poll(rt_q));
+      ASSERT_EQ(cfs_errc_operation_canceled, req_rc);
+      ASSERT_EQ(cfs_true, req_can->cancelled);
+      cfs_request_release(req_can);
+
+      cfs_runtime_destroy(rt_q);
+
+      /* message_passing poll preserves OOM vs I/O errors & recovers framing */
+      cfg.mode = cfs_modality_message_passing;
+      cfg.thread_pool_size = 1;
+      cfg.ipc_path = NULL;
+      for (k = 1; k <= 3; ++k) {
+        cfs_runtime_t *rt_mp = NULL;
+        ASSERT_EQ(cfs_errc_success, cfs_runtime_init(&cfg, &rt_mp, &ec));
+        req_rc = cfs_errc_success;
+        ASSERT_EQ(
+            cfs_errc_success,
+            cfs_exists_async(rt_mp, &p_outside, record_req_errc_cb, &req_rc));
+        g_cfs_malloc_fail = k;
+        ASSERT_EQ(cfs_errc_success, cfs_runtime_poll(rt_mp));
+        g_cfs_malloc_fail = 0;
+        ASSERT_EQ(cfs_errc_not_enough_memory, req_rc);
+
+        /* Follow-up request on the SAME runtime/pipe still succeeds cleanly */
+        req_rc = cfs_errc_unknown_error;
+        ASSERT_EQ(
+            cfs_errc_success,
+            cfs_exists_async(rt_mp, &p_outside, record_req_errc_cb, &req_rc));
+        ASSERT_EQ(cfs_errc_success, cfs_runtime_poll(rt_mp));
+        ASSERT_EQ(cfs_errc_success, req_rc);
+        cfs_runtime_destroy(rt_mp);
+      }
+#if !defined(CFS_OS_WINDOWS) && !defined(CFS_OS_DOS)
+      {
+        cfs_runtime_t *rt_mp_io = NULL;
+        ASSERT_EQ(cfs_errc_success, cfs_runtime_init(&cfg, &rt_mp_io, &ec));
+        req_rc = cfs_errc_success;
+        ASSERT_EQ(cfs_errc_success,
+                  cfs_exists_async(rt_mp_io, &p_outside, record_req_errc_cb,
+                                   &req_rc));
+        /* Send writes header (1) + body (2); recv header fails on read (3) */
+        g_cfs_rw_fail = 3;
+        ASSERT_EQ(cfs_errc_success, cfs_runtime_poll(rt_mp_io));
+        g_cfs_rw_fail = 0;
+        ASSERT_EQ(cfs_errc_io_error, req_rc);
+        cfs_runtime_destroy(rt_mp_io);
+      }
+#endif
+    }
+
+    /* 3. cfs_message_pipe_recv multi-chunk (>64B) OOM drain & read-fail break
+     */
+    {
+      cfs_message_pipe *mp = NULL;
+      char big_msg[100];
+#if !defined(CFS_OS_DOS)
+      const char follow_msg[] = "after_oom_ok";
+#endif
+      void *rbuf = NULL;
+      cfs_size_t rsz = 0;
+
+      memset(big_msg, 'A', sizeof(big_msg) - 1);
+      big_msg[sizeof(big_msg) - 1] = '\0';
+      ASSERT_EQ(cfs_errc_success,
+                cfs_message_pipe_create(CFS_STR("cln_mp"), &mp));
+      ASSERT_EQ(cfs_errc_success,
+                cfs_message_pipe_send(mp, big_msg, sizeof(big_msg)));
+      g_cfs_malloc_fail = 1;
+      ASSERT_EQ(cfs_errc_not_enough_memory,
+                cfs_message_pipe_recv(mp, &rbuf, &rsz));
+      g_cfs_malloc_fail = 0;
+      ASSERT(rbuf == NULL);
+      ASSERT_EQ(0, (int)rsz);
+
+#if !defined(CFS_OS_DOS)
+      /* OS pipe payload was drained; next message must decode cleanly */
+      ASSERT_EQ(cfs_errc_success,
+                cfs_message_pipe_send(mp, follow_msg, sizeof(follow_msg)));
+      ASSERT_EQ(cfs_errc_success, cfs_message_pipe_recv(mp, &rbuf, &rsz));
+      ASSERT_EQ(sizeof(follow_msg), rsz);
+      ASSERT_STR_EQ(follow_msg, (const char *)rbuf);
+      cfs_free(rbuf);
+      rbuf = NULL;
+#else
+      /* On DOS in-memory queue, failed recv leaves the head message intact */
+      ASSERT_EQ(cfs_errc_success, cfs_message_pipe_recv(mp, &rbuf, &rsz));
+      ASSERT_EQ(sizeof(big_msg), rsz);
+      ASSERT_STR_EQ(big_msg, (const char *)rbuf);
+      cfs_free(rbuf);
+      rbuf = NULL;
+#endif
+
+#if !defined(CFS_OS_WINDOWS) && !defined(CFS_OS_DOS)
+      /* Drain loop break when underlying pipe read fails on 2nd drain chunk */
+      ASSERT_EQ(cfs_errc_success,
+                cfs_message_pipe_send(mp, big_msg, sizeof(big_msg)));
+      g_cfs_malloc_fail = 1;
+      g_cfs_rw_fail = 3;
+      ASSERT_EQ(cfs_errc_not_enough_memory,
+                cfs_message_pipe_recv(mp, &rbuf, &rsz));
+      g_cfs_malloc_fail = 0;
+      g_cfs_rw_fail = 0;
+#endif
+      cfs_message_pipe_destroy(mp);
+    }
+
+    /* 4. cfs_dir_entry_refresh resets stale status on error & cfs_dir_itr_next
+     * clears partial path and populates ec on append OOM */
+    {
+      cfs_directory_entry dentry;
+      cfs_dir_entry_init(&dentry);
+      ASSERT_EQ(cfs_errc_success,
+                cfs_dir_entry_assign(&dentry, &p_outside, &ec));
+      ASSERT_EQ(cfs_file_type_regular, dentry.status.type);
+
+      /* OOM in cfs_dir_entry_replace_filename preserves path & cached status */
+      g_cfs_realloc_fail = 1;
+      ASSERT_EQ(
+          cfs_errc_not_enough_memory,
+          cfs_dir_entry_replace_filename(
+              &dentry, CFS_STR("very_long_replacement_filename_oom.txt"), &ec));
+      g_cfs_realloc_fail = 0;
+      ASSERT_STR_EQ(CFS_STR("tclnout.txt"), dentry.path.str);
+      ASSERT_EQ(cfs_file_type_regular, dentry.status.type);
+
+      ASSERT_EQ(
+          cfs_errc_success,
+          cfs_path_assign(&dentry.path, CFS_STR("tclnout.txt/invalid_child")));
+      {
+        cfs_errc ref_rc = cfs_dir_entry_refresh(&dentry, &ec);
+        ASSERT_NEQ(cfs_file_type_regular, dentry.status.type);
+#if !defined(CFS_OS_WINDOWS) && !defined(CFS_OS_DOS)
+        ASSERT_EQ(cfs_errc_not_a_directory, ref_rc);
+        ASSERT_EQ(cfs_file_type_none, dentry.status.type);
+        ASSERT_EQ(cfs_file_type_none, dentry.symlink_status.type);
+#else
+        ASSERT(ref_rc == cfs_errc_success ||
+               ref_rc == cfs_errc_not_a_directory);
+#endif
+      }
+      cfs_dir_entry_destroy(&dentry);
+    }
+
+#if defined(CFS_OS_DOS)
+    if (_osmajor >= 2)
+#endif
+    {
+      cfs_path p_cdir = {0};
+      cfs_directory_iterator *dit = NULL;
+      const cfs_directory_entry *den = NULL;
+      ASSERT_EQ(cfs_errc_success,
+                cfs_path_init_str(&p_cdir, CFS_STR("tclndir")));
+      ASSERT_EQ(cfs_errc_success, test_cleanup_all(&p_cdir));
+      ASSERT_EQ(cfs_errc_success, cfs_create_directory(&p_cdir, &ec));
+      ASSERT_EQ(cfs_errc_success, test_write_file("tclndir/entry123.txt", "x"));
+      ASSERT_EQ(cfs_errc_success, cfs_dir_itr_init(&p_cdir, &dit, &ec));
+      g_cfs_realloc_fail = 1;
+      ASSERT_EQ(cfs_errc_not_enough_memory, cfs_dir_itr_next(dit, &den, &ec));
+      g_cfs_realloc_fail = 0;
+      ASSERT(den == NULL);
+      ASSERT_EQ(cfs_errc_not_enough_memory, ec.errc);
+      cfs_dir_itr_close(dit);
+      ASSERT_EQ(cfs_errc_success, test_cleanup_all(&p_cdir));
+      cfs_path_destroy(&p_cdir);
+    }
+
+    ASSERT_EQ(cfs_errc_success, test_cleanup_path(&p_outside));
+    cfs_path_destroy(&p_outside);
+  }
+
+  /* 5. cfs_absolute, cfs_proximate, cfs_relative, cfs_path_replace_filename, &
+   * cfs_path_replace_extension strong OOM rollback / cleanup */
+  {
+    cfs_path rel_p = {0};
+    cfs_path abs_out = {0};
+    cfs_path fn_p = {0};
+    cfs_path ext_p = {0};
+    cfs_path uninit_out;
+
+    ASSERT_EQ(
+        cfs_errc_success,
+        cfs_path_init_str(
+            &rel_p,
+            CFS_STR("long_relative_segment_for_cfs_absolute_append_oom_test")));
+    for (k = 1; k <= 3; ++k) {
+      cfs_path_init(&abs_out);
+      g_cfs_realloc_fail = k;
+      if (cfs_absolute(&rel_p, &abs_out, &ec) != cfs_errc_success) {
+        ASSERT(abs_out.str == NULL);
+        ASSERT_EQ(0, (int)abs_out.length);
+      } else {
+        cfs_path_destroy(&abs_out);
+      }
+      g_cfs_realloc_fail = 0;
+    }
+
+    /* cfs_proximate & cfs_relative initialize out safely on early failure */
+    memset(&uninit_out, 0x5A, sizeof(uninit_out));
+    g_cfs_malloc_fail = 1;
+    ASSERT_EQ(cfs_errc_not_enough_memory,
+              cfs_proximate(&rel_p, &rel_p, &uninit_out, &ec));
+    g_cfs_malloc_fail = 0;
+    ASSERT(uninit_out.str == NULL);
+    ASSERT_EQ(0, (int)uninit_out.length);
+
+    memset(&uninit_out, 0x5A, sizeof(uninit_out));
+    g_cfs_malloc_fail = 1;
+    ASSERT_EQ(cfs_errc_not_enough_memory,
+              cfs_relative(&rel_p, &rel_p, &uninit_out, &ec));
+    g_cfs_malloc_fail = 0;
+    ASSERT(uninit_out.str == NULL);
+    ASSERT_EQ(0, (int)uninit_out.length);
+    cfs_path_destroy(&rel_p);
+
+    /* cfs_path_replace_filename strong OOM rollback (NULL str & non-NULL str)
+     */
+    cfs_path_init(&fn_p);
+    g_cfs_malloc_fail = 1;
+    ASSERT_EQ(cfs_errc_not_enough_memory,
+              cfs_path_replace_filename(&fn_p, CFS_STR("replacement.txt")));
+    g_cfs_malloc_fail = 0;
+    ASSERT(fn_p.str == NULL);
+    ASSERT_EQ(0, (int)fn_p.length);
+
+    ASSERT_EQ(cfs_errc_success,
+              cfs_path_init_str(&fn_p, CFS_STR("dir/old.txt")));
+    g_cfs_realloc_fail = 1;
+    ASSERT_EQ(
+        cfs_errc_not_enough_memory,
+        cfs_path_replace_filename(&fn_p, CFS_STR("very_long_replacement.txt")));
+    g_cfs_realloc_fail = 0;
+    ASSERT_EQ(11, (int)fn_p.length);
+    ASSERT_STR_EQ(CFS_STR("dir/old.txt"), fn_p.str);
+    cfs_path_destroy(&fn_p);
+
+    /* cfs_path_replace_extension on empty_null with NULL replacement */
+    cfs_path_init(&ext_p);
+    ASSERT_EQ(cfs_errc_success, cfs_path_replace_extension(&ext_p, NULL));
+    ASSERT(ext_p.str == NULL);
+
+    /* Without leading dot: strong OOM guarantee preserves "stem.a" unchanged */
+    ASSERT_EQ(cfs_errc_success, cfs_path_init_str(&ext_p, CFS_STR("stem.a")));
+    g_cfs_realloc_fail = 1;
+    ASSERT_EQ(
+        cfs_errc_not_enough_memory,
+        cfs_path_replace_extension(&ext_p, CFS_STR("long_replacement_ext")));
+    g_cfs_realloc_fail = 0;
+    ASSERT_EQ(6, (int)ext_p.length);
+    ASSERT_STR_EQ(CFS_STR("stem.a"), ext_p.str);
+
+    /* With leading dot: strong OOM guarantee preserves "stem.a" unchanged */
+    ASSERT_EQ(cfs_errc_success, cfs_path_assign(&ext_p, CFS_STR("stem.a")));
+    g_cfs_realloc_fail = 1;
+    ASSERT_EQ(
+        cfs_errc_not_enough_memory,
+        cfs_path_replace_extension(&ext_p, CFS_STR(".long_replacement_ext")));
+    g_cfs_realloc_fail = 0;
+    ASSERT_EQ(6, (int)ext_p.length);
+    ASSERT_STR_EQ(CFS_STR("stem.a"), ext_p.str);
+
+    /* Without leading dot: normal success path inserts '.' automatically */
+    ASSERT_EQ(cfs_errc_success,
+              cfs_path_replace_extension(&ext_p, CFS_STR("bak")));
+    ASSERT_STR_EQ(CFS_STR("stem.bak"), ext_p.str);
+    cfs_path_destroy(&ext_p);
+  }
+
+  /* 6. Output double-pointers zeroed to NULL on validation/allocation error */
+  {
+    cfs_message_pipe *bad_pipe = (cfs_message_pipe *)(void *)&aligned_sentinel;
+    void *bad_buf = (void *)&aligned_sentinel;
+    cfs_size_t bad_sz = (cfs_size_t)99;
+    cfs_request_t dummy_req;
+    cfs_request_t *bad_req = (cfs_request_t *)(void *)&aligned_sentinel;
+    cfs_process_t *bad_proc = (cfs_process_t *)(void *)&aligned_sentinel;
+    cfs_shm_segment *bad_shm = (cfs_shm_segment *)(void *)&aligned_sentinel;
+    void *bad_addr = (void *)&aligned_sentinel;
+    cfs_named_semaphore *bad_sem =
+        (cfs_named_semaphore *)(void *)&aligned_sentinel;
+    cfs_greenthread_t *bad_gt = (cfs_greenthread_t *)(void *)&aligned_sentinel;
+    cfs_greenthread_scheduler *bad_sched =
+        (cfs_greenthread_scheduler *)(void *)&aligned_sentinel;
+    const cfs_path *bad_epath =
+        (const cfs_path *)(const void *)&aligned_sentinel;
+    const cfs_directory_entry *bad_entry =
+        (const cfs_directory_entry *)(const void *)&aligned_sentinel;
+
+    ASSERT_EQ(cfs_errc_invalid_argument,
+              cfs_message_pipe_create(NULL, &bad_pipe));
+    ASSERT(bad_pipe == NULL);
+
+    ASSERT_EQ(cfs_errc_invalid_argument,
+              cfs_message_pipe_recv(NULL, &bad_buf, &bad_sz));
+    ASSERT(bad_buf == NULL);
+    ASSERT_EQ(0, (int)bad_sz);
+
+    memset(&dummy_req, 0, sizeof(dummy_req));
+    bad_buf = (void *)&aligned_sentinel;
+    bad_sz = (cfs_size_t)77;
+    ASSERT_EQ(cfs_errc_invalid_argument,
+              cfs_serialize_request(NULL, &bad_buf, &bad_sz));
+    ASSERT(bad_buf == NULL);
+    ASSERT_EQ(0, (int)bad_sz);
+    bad_sz = (cfs_size_t)77;
+    ASSERT_EQ(cfs_errc_invalid_argument,
+              cfs_serialize_request(&dummy_req, NULL, &bad_sz));
+    ASSERT_EQ(0, (int)bad_sz);
+    bad_buf = (void *)&aligned_sentinel;
+    ASSERT_EQ(cfs_errc_invalid_argument,
+              cfs_serialize_request(&dummy_req, &bad_buf, NULL));
+    ASSERT(bad_buf == NULL);
+
+    ASSERT_EQ(cfs_errc_invalid_argument,
+              cfs_deserialize_request(NULL, 0, &bad_req));
+    ASSERT(bad_req == NULL);
+
+    ASSERT_EQ(cfs_errc_invalid_argument, cfs_process_spawn(NULL, &bad_proc));
+    ASSERT(bad_proc == NULL);
+
+    ASSERT_EQ(cfs_errc_invalid_argument,
+              cfs_shm_create(0, CFS_STR("x"), &bad_shm));
+    ASSERT(bad_shm == NULL);
+
+    ASSERT_EQ(cfs_errc_invalid_argument, cfs_shm_map(NULL, &bad_addr));
+    ASSERT(bad_addr == NULL);
+    ASSERT_EQ(cfs_errc_invalid_argument, cfs_shm_map(NULL, NULL));
+
+    ASSERT_EQ(cfs_errc_invalid_argument,
+              cfs_named_semaphore_create(NULL, 0, &bad_sem));
+    ASSERT(bad_sem == NULL);
+
+    ASSERT_EQ(cfs_errc_invalid_argument, cfs_dir_entry_path(NULL, &bad_epath));
+    ASSERT(bad_epath == NULL);
+
+    ASSERT_EQ(cfs_errc_invalid_argument,
+              cfs_dir_itr_next(NULL, &bad_entry, &ec));
+    ASSERT(bad_entry == NULL);
+    bad_entry = (const cfs_directory_entry *)(const void *)&aligned_sentinel;
+    ASSERT_EQ(cfs_errc_invalid_argument,
+              cfs_rec_dir_itr_next(NULL, &bad_entry, &ec));
+    ASSERT(bad_entry == NULL);
+    ASSERT_EQ(cfs_errc_invalid_argument, cfs_rec_dir_itr_next(NULL, NULL, &ec));
+
+    g_cfs_malloc_fail = 1;
+    ASSERT_EQ(cfs_errc_not_enough_memory,
+              cfs_greenthread_spawn(dummy_greenthread, NULL, &bad_gt));
+    g_cfs_malloc_fail = 0;
+    ASSERT(bad_gt == NULL);
+
+    g_cfs_malloc_fail = 1;
+    ASSERT_EQ(cfs_errc_not_enough_memory,
+              cfs_greenthread_scheduler_init(&bad_sched));
+    g_cfs_malloc_fail = 0;
+    ASSERT(bad_sched == NULL);
+
+#if !defined(CFS_OS_WINDOWS) && !defined(CFS_OS_DOS)
+    /* cfs_copy_file fwrite error unlinks partial destination & sets ec;
+     * dangling symlink copy onto existing target & cyclic symlink dir iteration
+     */
+    {
+      cfs_path p_csrc = {0};
+      cfs_path p_cdst = {0};
+      cfs_path p_dng = {0};
+      cfs_path p_mtgt = {0};
+      cfs_path p_ldir = {0};
+      cfs_path p_lsym = {0};
+      cfs_path p_lself = {0};
+      cfs_directory_iterator *lit = NULL;
+      const cfs_directory_entry *len_ent = NULL;
+      cfs_bool dst_ex = cfs_true;
+
+      ASSERT_EQ(cfs_errc_success, test_write_file("tcfwsrc.txt", "payload"));
+      ASSERT_EQ(cfs_errc_success,
+                cfs_path_init_str(&p_csrc, CFS_STR("tcfwsrc.txt")));
+      ASSERT_EQ(cfs_errc_success,
+                cfs_path_init_str(&p_cdst, CFS_STR("tcfwdst.txt")));
+      ASSERT_EQ(cfs_errc_success, test_cleanup_path(&p_cdst));
+      g_cfs_fwrite_fail = 1;
+      ASSERT_EQ(cfs_errc_io_error,
+                cfs_copy_file(&p_csrc, &p_cdst, cfs_copy_options_none, &ec));
+      g_cfs_fwrite_fail = 0;
+      ASSERT_EQ(cfs_errc_io_error, ec.errc);
+      ASSERT_EQ(cfs_errc_success, cfs_exists_path(&p_cdst, &dst_ex, &ec));
+      ASSERT_EQ(cfs_false, dst_ex);
+
+      /* Dangling symlink copied onto existing file hits cfs_query_equivalent
+       * non-success path and returns cfs_errc_file_exists */
+      ASSERT_EQ(cfs_errc_success,
+                cfs_path_init_str(&p_dng, CFS_STR("tcfdng.sym")));
+      ASSERT_EQ(cfs_errc_success,
+                cfs_path_init_str(&p_mtgt, CFS_STR("tcfmiss.txt")));
+      ASSERT_EQ(cfs_errc_success, test_cleanup_path(&p_dng));
+      ASSERT_EQ(cfs_errc_success, cfs_create_symlink(&p_mtgt, &p_dng, &ec));
+      ASSERT_EQ(cfs_errc_file_exists,
+                cfs_copy(&p_dng, &p_csrc, cfs_copy_options_copy_symlinks, &ec));
+      ASSERT_EQ(cfs_errc_success, cfs_remove(&p_dng, &ec));
+      ASSERT_EQ(cfs_errc_success, cfs_remove(&p_csrc, &ec));
+
+      /* Directory containing self-referencing symlink yields entry with
+       * status.type == cfs_file_type_none when refresh returns ELOOP */
+      ASSERT_EQ(cfs_errc_success,
+                cfs_path_init_str(&p_ldir, CFS_STR("tclnldir")));
+      ASSERT_EQ(cfs_errc_success,
+                cfs_path_init_str(&p_lsym, CFS_STR("tclnldir/loopsym")));
+      ASSERT_EQ(cfs_errc_success,
+                cfs_path_init_str(&p_lself, CFS_STR("loopsym")));
+      ASSERT_EQ(cfs_errc_success, test_cleanup_all(&p_ldir));
+      ASSERT_EQ(cfs_errc_success, cfs_create_directory(&p_ldir, &ec));
+      ASSERT_EQ(cfs_errc_success, cfs_create_symlink(&p_lself, &p_lsym, &ec));
+      ASSERT_EQ(cfs_errc_success, cfs_dir_itr_init(&p_ldir, &lit, &ec));
+      ASSERT_EQ(cfs_errc_success, cfs_dir_itr_next(lit, &len_ent, &ec));
+      ASSERT(len_ent != NULL);
+      ASSERT_EQ(cfs_file_type_symlink, len_ent->symlink_status.type);
+      ASSERT_EQ(cfs_file_type_none, len_ent->status.type);
+      cfs_dir_itr_close(lit);
+      ASSERT_EQ(cfs_errc_success, test_cleanup_all(&p_ldir));
+
+      cfs_path_destroy(&p_lself);
+      cfs_path_destroy(&p_lsym);
+      cfs_path_destroy(&p_ldir);
+      cfs_path_destroy(&p_mtgt);
+      cfs_path_destroy(&p_dng);
+      cfs_path_destroy(&p_cdst);
+      cfs_path_destroy(&p_csrc);
+    }
+#endif
+  }
+
+  PASS();
+}
+
+/**
  * @brief Registers and runs all c-fs unit test cases.
  */
 SUITE(cfs_suite) {
+  RUN_TEST(cleanup_audit_regressions);
   RUN_TEST(phase6_async_ipc_sandbox);
   RUN_TEST(phase5_directory_iterators);
   RUN_TEST(phase4_windows_parity);

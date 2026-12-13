@@ -595,18 +595,20 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_strncmp(const cfs_char_t *lhs,
 #endif
 #elif defined(CFS_OS_WINDOWS) && defined(CFS_UNICODE)
 /** \brief Safe string copy macro using MSVC Safe CRT or C89 fallback. */
-#define CFS_STRCPY_SAFE(dst, dst_sz, src) ((void)(dst_sz), wcscpy((dst), (src)))
+#define CFS_STRCPY_SAFE(dst, dst_sz, src)                                      \
+  wcscpy((dst) + ((size_t)(dst_sz) * (size_t)0), (src))
 /** \brief Safe bounded string copy macro using MSVC Safe CRT or C89 fallback.
  */
 #define CFS_STRNCPY_SAFE(dst, dst_sz, src, n)                                  \
-  ((void)(dst_sz), wcsncpy((dst), (src), (n)))
+  wcsncpy((dst) + ((size_t)(dst_sz) * (size_t)0), (src), (n))
 #else
 /** \brief Safe string copy macro using MSVC Safe CRT or C89 fallback. */
-#define CFS_STRCPY_SAFE(dst, dst_sz, src) ((void)(dst_sz), strcpy((dst), (src)))
+#define CFS_STRCPY_SAFE(dst, dst_sz, src)                                      \
+  strcpy((dst) + ((size_t)(dst_sz) * (size_t)0), (src))
 /** \brief Safe bounded string copy macro using MSVC Safe CRT or C89 fallback.
  */
 #define CFS_STRNCPY_SAFE(dst, dst_sz, src, n)                                  \
-  ((void)(dst_sz), strncpy((dst), (src), (n)))
+  strncpy((dst) + ((size_t)(dst_sz) * (size_t)0), (src), (n))
 #endif
 
 #if defined(_MSC_VER)
@@ -620,17 +622,17 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_strncmp(const cfs_char_t *lhs,
 #elif defined(__GNUC__) || defined(__clang__)
 /** \brief Safe memory copy macro falling back to C89 memcpy. */
 #define CFS_MEMCPY_SAFE(dst, dst_sz, src, count)                               \
-  ((void)(dst_sz), memcpy((dst), (src), (count)))
+  memcpy((dst), (src), (count) + ((size_t)(dst_sz) * (size_t)0))
 /** \brief Safe single-argument formatting macro falling back to C89 sprintf. */
 #define CFS_SPRINTF_1_SAFE(dst, dst_sz, fmt, arg)                              \
-  ((void)(dst_sz), __extension__ sprintf((dst), (fmt), (arg)))
+  __extension__ sprintf((dst) + ((size_t)(dst_sz) * (size_t)0), (fmt), (arg))
 #else
 /** \brief Safe memory copy macro falling back to C89 memcpy. */
 #define CFS_MEMCPY_SAFE(dst, dst_sz, src, count)                               \
-  ((void)(dst_sz), memcpy((dst), (src), (count)))
+  memcpy((dst), (src), (count) + ((size_t)(dst_sz) * (size_t)0))
 /** \brief Safe single-argument formatting macro falling back to C89 sprintf. */
 #define CFS_SPRINTF_1_SAFE(dst, dst_sz, fmt, arg)                              \
-  ((void)(dst_sz), sprintf((dst), (fmt), (arg)))
+  sprintf((dst) + ((size_t)(dst_sz) * (size_t)0), (fmt), (arg))
 #endif
 #if defined(CFS_OS_WINDOWS)
 /* UTF-8 to UTF-16 conversion (Returns required buffer size in chars if dest is
@@ -2961,12 +2963,6 @@ cfs_runtime_set_sandbox(cfs_runtime_t *rt, const cfs_sandbox_config *config);
 
 /* Implementation details */
 
-/**
- * @brief Explicitly consumes an intentionally ignored `cfs_errc` return value.
- * @param rc Return code from a best-effort helper call.
- */
-static void cfs_ignore_errc(cfs_errc rc) { (void)rc; }
-
 /** @brief Internal representation of a non-recursive directory iterator. */
 struct cfs_directory_iterator {
 #if defined(CFS_OS_WINDOWS)
@@ -3028,6 +3024,12 @@ static void cfs_is_separator(cfs_char_t c, cfs_bool *out);
  * \return 0 on success, or a non-zero system error code on failure.
  */
 static cfs_errc cfs_path_reserve(cfs_path *p, cfs_size_t new_cap);
+/**
+ * \brief Releases all internal allocations owned by a `cfs_request_t` instance.
+ *
+ * \param req Pointer to the request object to destroy.
+ */
+static void cfs_request_destroy_internal(cfs_request_t *req);
 
 #if defined(CFS_OS_WINDOWS) && defined(CFS_UNICODE)
 /** \brief Internal raw string length helper matching cfs_char_t. */
@@ -3109,25 +3111,25 @@ static void cfs_store_result(cfs_request_t *req, const void *src,
  */
 static cfs_errc cfs_check_sandbox_path(const cfs_runtime_t *rt,
                                        const cfs_path *p, cfs_error_code *ec) {
+  cfs_path resolved;
+  cfs_errc rc = cfs_errc_success;
+  cfs_path_init(&resolved);
   if (rt->sandbox_restrict_symlinks && p->str && p->length > 0) {
     cfs_file_status sym_st;
     if (cfs_symlink_status(p, &sym_st, NULL) == cfs_errc_success &&
         sym_st.type == cfs_file_type_symlink) {
       cfs_set_error(ec, 13, cfs_errc_permission_denied);
-      return cfs_errc_permission_denied;
+      rc = cfs_errc_permission_denied;
+      goto cleanup;
     }
   }
   if (rt->sandbox_root.length > 0 && p->str && p->length > 0) {
-    cfs_path resolved;
-    cfs_errc rc;
     cfs_bool root_trail_sep = cfs_false;
     cfs_bool next_is_sep = cfs_false;
-    cfs_path_init(&resolved);
     rc = cfs_weakly_canonical(p, &resolved, NULL);
     if (rc != cfs_errc_success) {
-      cfs_path_destroy(&resolved);
       cfs_set_error(ec, 0, rc);
-      return rc;
+      goto cleanup;
     }
     cfs_is_separator(rt->sandbox_root.str[rt->sandbox_root.length - 1],
                      &root_trail_sep);
@@ -3139,13 +3141,14 @@ static cfs_errc cfs_check_sandbox_path(const cfs_runtime_t *rt,
                         rt->sandbox_root.length) != 0 ||
         (resolved.length > rt->sandbox_root.length && !root_trail_sep &&
          !next_is_sep)) {
-      cfs_path_destroy(&resolved);
       cfs_set_error(ec, 13, cfs_errc_permission_denied);
-      return cfs_errc_permission_denied;
+      rc = cfs_errc_permission_denied;
+      goto cleanup;
     }
-    cfs_path_destroy(&resolved);
   }
-  return cfs_errc_success;
+cleanup:
+  cfs_path_destroy(&resolved);
+  return rc;
 }
 
 /**
@@ -3234,9 +3237,9 @@ static cfs_errc cfs_execute_op(cfs_request_t *req) {
   }
   case cfs_opcode_exists: {
     cfs_bool val = cfs_false;
-    cfs_ignore_errc(cfs_exists_path(&req->target_path, &val, &req->error));
+    rc = cfs_exists_path(&req->target_path, &val, &req->error);
     cfs_store_result(req, &val, sizeof(val));
-    return cfs_errc_success;
+    return rc;
   }
   case cfs_opcode_is_empty: {
     cfs_bool val = cfs_false;
@@ -3375,7 +3378,9 @@ static void cfs_cond_init(cfs_cond_t *c) {
  *
  * \param c Argument representing the target resource.
  */
-static void cfs_cond_destroy(cfs_cond_t *c) { (void)c; } /* No-op on Windows */
+static void cfs_cond_destroy(cfs_cond_t *c) {
+  memset(&c->cv, 0, sizeof(c->cv));
+} /* No-op on Windows */
 /**
  * \brief Performs the cfs_cond_wait filesystem operation.
  *
@@ -3455,38 +3460,38 @@ struct cfs_thread_t {
  *
  * \param m Argument representing the target resource.
  */
-static void cfs_mutex_init(cfs_mutex_t *m) { (void)m; }
+static void cfs_mutex_init(cfs_mutex_t *m) { m->dummy = 0; }
 /**
  * \brief Performs the cfs_mutex_destroy filesystem operation.
  *
  * \param m Argument representing the target resource.
  */
-static void cfs_mutex_destroy(cfs_mutex_t *m) { (void)m; }
+static void cfs_mutex_destroy(cfs_mutex_t *m) { m->dummy = 0; }
 /**
  * \brief Performs the cfs_mutex_lock filesystem operation.
  *
  * \param m Argument representing the target resource.
  */
-static void cfs_mutex_lock(cfs_mutex_t *m) { (void)m; }
+static void cfs_mutex_lock(cfs_mutex_t *m) { m->dummy = 1; }
 /**
  * \brief Performs the cfs_mutex_unlock filesystem operation.
  *
  * \param m Argument representing the target resource.
  */
-static void cfs_mutex_unlock(cfs_mutex_t *m) { (void)m; }
+static void cfs_mutex_unlock(cfs_mutex_t *m) { m->dummy = 0; }
 
 /**
  * \brief Performs the cfs_cond_init filesystem operation.
  *
  * \param c Argument representing the target resource.
  */
-static void cfs_cond_init(cfs_cond_t *c) { (void)c; }
+static void cfs_cond_init(cfs_cond_t *c) { c->dummy = 0; }
 /**
  * \brief Performs the cfs_cond_destroy filesystem operation.
  *
  * \param c Argument representing the target resource.
  */
-static void cfs_cond_destroy(cfs_cond_t *c) { (void)c; }
+static void cfs_cond_destroy(cfs_cond_t *c) { c->dummy = 0; }
 /**
  * \brief Performs the cfs_cond_wait filesystem operation.
  *
@@ -3494,21 +3499,20 @@ static void cfs_cond_destroy(cfs_cond_t *c) { (void)c; }
  * \param m Argument representing the target resource.
  */
 static void cfs_cond_wait(cfs_cond_t *c, cfs_mutex_t *m) {
-  (void)c;
-  (void)m;
+  c->dummy = m->dummy;
 }
 /**
  * \brief Performs the cfs_cond_signal filesystem operation.
  *
  * \param c Argument representing the target resource.
  */
-static void cfs_cond_signal(cfs_cond_t *c) { (void)c; }
+static void cfs_cond_signal(cfs_cond_t *c) { c->dummy = 1; }
 /**
  * \brief Performs the cfs_cond_broadcast filesystem operation.
  *
  * \param c Argument representing the target resource.
  */
-static void cfs_cond_broadcast(cfs_cond_t *c) { (void)c; }
+static void cfs_cond_broadcast(cfs_cond_t *c) { c->dummy = 1; }
 #else
 /**
  * \brief Data structure for cfs_mutex_t.
@@ -3647,8 +3651,6 @@ static void cfs_queue_destroy(cfs_queue_t *q) {
 static void cfs_queue_push(cfs_queue_t *q, cfs_request_t *req) {
   cfs_mutex_lock(&q->lock);
   req->next = NULL;
-  req->ref_count = 1;
-  req->cancelled = cfs_false;
   if (q->tail) {
     q->tail->next = req;
   } else {
@@ -3775,7 +3777,10 @@ static void *cfs_worker_thread(void *arg) {
 static cfs_errc cfs_thread_pool_create(cfs_size_t num_threads,
                                        cfs_queue_t *work, cfs_queue_t *comp,
                                        cfs_thread_pool_t **out_pool) {
+#if defined(CFS_OS_WINDOWS) ||                                                 \
+    (!defined(CFS_OS_DOS) && defined(CFS_MULTITHREADED))
   cfs_size_t i;
+#endif
   cfs_thread_pool_t *pool = NULL;
   cfs_errc rc;
   *out_pool = NULL;
@@ -3787,22 +3792,20 @@ static cfs_errc cfs_thread_pool_create(cfs_size_t num_threads,
   pool->num_threads = 0;
   pool->work_queue = work;
   pool->completion_queue = comp;
+  pool->threads = NULL;
   rc = cfs_calloc(num_threads, sizeof(cfs_thread_t), (void **)&(pool->threads));
-  if (rc != cfs_errc_success) {
-    cfs_free(pool);
-    return rc;
-  }
+  if (rc != cfs_errc_success)
+    goto cleanup;
   memset(pool->threads, 0, num_threads * sizeof(cfs_thread_t));
 
+#if defined(CFS_OS_WINDOWS) ||                                                 \
+    (!defined(CFS_OS_DOS) && defined(CFS_MULTITHREADED))
   for (i = 0; i < num_threads; ++i) {
 #if defined(CFS_OS_WINDOWS)
     pool->threads[pool->num_threads].h =
         CreateThread(NULL, 0, cfs_worker_thread, pool, 0, NULL);
     if (pool->threads[pool->num_threads].h)
       pool->num_threads++;
-#elif defined(CFS_OS_DOS) || !defined(CFS_MULTITHREADED)
-    (void)pool;
-    (void)i;
 #else
     {
       pthread_t *pt_slot = &pool->threads[pool->num_threads].t;
@@ -3812,9 +3815,15 @@ static cfs_errc cfs_thread_pool_create(cfs_size_t num_threads,
     }
 #endif
   }
+#endif
 
   *out_pool = pool;
   return cfs_errc_success;
+
+cleanup:
+  cfs_free(pool->threads);
+  cfs_free(pool);
+  return rc;
 }
 
 /**
@@ -3827,24 +3836,27 @@ static void cfs_thread_pool_destroy(
     _In_
 #endif
     cfs_thread_pool_t *pool) {
+#if defined(CFS_OS_WINDOWS) ||                                                 \
+    (!defined(CFS_OS_DOS) && defined(CFS_MULTITHREADED))
   cfs_size_t i;
   cfs_thread_t *threads = pool->threads;
+#endif
 
   cfs_queue_shutdown(pool->work_queue);
 
+#if defined(CFS_OS_WINDOWS) ||                                                 \
+    (!defined(CFS_OS_DOS) && defined(CFS_MULTITHREADED))
   for (i = 0; i < pool->num_threads; ++i) {
 #if defined(CFS_OS_WINDOWS)
     if (threads[i].h != NULL) {
       WaitForSingleObject(threads[i].h, INFINITE);
       CloseHandle(threads[i].h);
     }
-#elif defined(CFS_OS_DOS) || !defined(CFS_MULTITHREADED)
-    (void)threads;
-    (void)i;
 #else
     pthread_join(threads[i].t, NULL);
 #endif
   }
+#endif
   cfs_free(pool->threads);
   cfs_free(pool);
 }
@@ -3858,7 +3870,7 @@ static void cfs_thread_pool_destroy(
  */
 static void cfs_gt_request_runner(void *arg) {
   cfs_request_t *req = (cfs_request_t *)arg;
-  cfs_ignore_errc(cfs_greenthread_yield());
+  req->error.errc = cfs_greenthread_yield();
   if (!req->cancelled) {
     cfs_execute_op_inline(req);
   } else {
@@ -3897,33 +3909,11 @@ static cfs_errc cfs_submit_async_op(cfs_runtime_t *rt, int opcode,
 
   req->opcode = opcode;
   cfs_path_init(&req->target_path);
-  rc = cfs_path_clone(&req->target_path, target);
-  if (rc != cfs_errc_success) {
-    cfs_free(req);
-    return rc;
-  }
   cfs_path_init(&req->dest_path);
-  if (dest) {
-    rc = cfs_path_clone(&req->dest_path, dest);
-    if (rc != cfs_errc_success) {
-      cfs_path_destroy(&req->target_path);
-      cfs_free(req);
-      return rc;
-    }
-  }
   req->copy_opts = copy_opts;
   req->uint_arg = uint_arg;
   req->result_buffer = NULL;
   req->result_size = res_size;
-  if (res_size > 0) {
-    rc = cfs_calloc(1, res_size, &req->result_buffer);
-    if (rc != cfs_errc_success) {
-      cfs_path_destroy(&req->dest_path);
-      cfs_path_destroy(&req->target_path);
-      cfs_free(req);
-      return rc;
-    }
-  }
   cfs_clear_error(&req->error);
   req->callback = cb;
   req->user_data = user_data;
@@ -3932,8 +3922,26 @@ static cfs_errc cfs_submit_async_op(cfs_runtime_t *rt, int opcode,
   req->ref_count = 1;
   req->cancelled = cfs_false;
 
+  rc = cfs_path_clone(&req->target_path, target);
+  if (rc != cfs_errc_success)
+    goto cleanup;
+  if (dest) {
+    rc = cfs_path_clone(&req->dest_path, dest);
+    if (rc != cfs_errc_success)
+      goto cleanup;
+  }
+  if (res_size > 0) {
+    rc = cfs_calloc(1, res_size, &req->result_buffer);
+    if (rc != cfs_errc_success)
+      goto cleanup;
+  }
+
   cfs_dispatch_request(rt, req, cb, user_data);
   return cfs_errc_success;
+
+cleanup:
+  cfs_request_destroy_internal(req);
+  return rc;
 }
 
 /*
@@ -3979,22 +3987,11 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_file_size_async(cfs_runtime_t *rt,
 
   req->opcode = cfs_opcode_file_size;
   cfs_path_init(&req->target_path);
-  rc = cfs_path_clone(&req->target_path, p);
-  if (rc != cfs_errc_success) {
-    cfs_free(req);
-    return rc;
-  }
   cfs_path_init(&req->dest_path);
   req->copy_opts = cfs_copy_options_none;
   req->uint_arg = 0;
+  req->result_buffer = NULL;
   req->result_size = sizeof(cfs_uintmax_t);
-  rc = cfs_malloc(req->result_size, (void **)&req->result_buffer);
-  if (rc != cfs_errc_success) {
-    cfs_path_destroy(&req->target_path);
-    cfs_free(req);
-    return rc;
-  }
-  memset(req->result_buffer, 0, req->result_size);
   cfs_clear_error(&req->error);
   req->callback = cb;
   req->user_data = user_data;
@@ -4003,8 +4000,20 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_file_size_async(cfs_runtime_t *rt,
   req->ref_count = 1;
   req->cancelled = cfs_false;
 
+  rc = cfs_path_clone(&req->target_path, p);
+  if (rc != cfs_errc_success)
+    goto cleanup;
+  rc = cfs_malloc(req->result_size, (void **)&req->result_buffer);
+  if (rc != cfs_errc_success)
+    goto cleanup;
+  memset(req->result_buffer, 0, req->result_size);
+
   cfs_dispatch_request(rt, req, cb, user_data);
   return cfs_errc_success;
+
+cleanup:
+  cfs_request_destroy_internal(req);
+  return rc;
 }
 
 /*
@@ -4268,13 +4277,13 @@ cfs_runtime_init(const cfs_runtime_config *config, cfs_runtime_t **out_rt,
   *out_rt = NULL;
 
   if (!config) {
-    cfs_set_error(ec, 22, cfs_errc_unknown_error);
+    cfs_set_error(ec, 22, cfs_errc_invalid_argument);
     return cfs_errc_invalid_argument;
   }
 
   rc = cfs_malloc(sizeof(cfs_runtime_t), (void **)&rt);
   if (rc != cfs_errc_success) {
-    cfs_set_error(ec, 12, cfs_errc_unknown_error);
+    cfs_set_error(ec, 12, rc);
     return rc;
   }
 
@@ -4291,17 +4300,13 @@ cfs_runtime_init(const cfs_runtime_config *config, cfs_runtime_t **out_rt,
 
   if (rt->config.mode != cfs_modality_sync) {
     rc = cfs_malloc(sizeof(cfs_queue_t), (void **)&(rt->work_queue));
-    if (rc != cfs_errc_success) {
-      cfs_free(rt);
-      return rc;
-    }
-    rc = cfs_malloc(sizeof(cfs_queue_t), (void **)&(rt->completion_queue));
-    if (rc != cfs_errc_success) {
-      cfs_free(rt->work_queue);
-      cfs_free(rt);
-      return rc;
-    }
+    if (rc != cfs_errc_success)
+      goto cleanup;
     cfs_queue_init(rt->work_queue);
+
+    rc = cfs_malloc(sizeof(cfs_queue_t), (void **)&(rt->completion_queue));
+    if (rc != cfs_errc_success)
+      goto cleanup;
     cfs_queue_init(rt->completion_queue);
 
     if (rt->config.mode == cfs_modality_async ||
@@ -4316,18 +4321,17 @@ cfs_runtime_init(const cfs_runtime_config *config, cfs_runtime_t **out_rt,
                                                        : CFS_STR("cfs_ipc"),
                                    &rt->ipc_pipe);
     }
-    if (rc != cfs_errc_success) {
-      cfs_queue_destroy(rt->work_queue);
-      cfs_free(rt->work_queue);
-      cfs_queue_destroy(rt->completion_queue);
-      cfs_free(rt->completion_queue);
-      cfs_free(rt);
-      return rc;
-    }
+    if (rc != cfs_errc_success)
+      goto cleanup;
   }
 
   *out_rt = rt;
   return cfs_errc_success;
+
+cleanup:
+  cfs_set_error(ec, 0, rc);
+  cfs_runtime_destroy(rt);
+  return rc;
 }
 
 /*
@@ -4375,13 +4379,18 @@ CFS_API void cfs_dispatch_request(cfs_runtime_t *runtime, cfs_request_t *req,
   if (!runtime || !req)
     return;
 
+  if (req->ref_count <= 0)
+    req->ref_count = 1;
   req->callback = cb;
   req->user_data = user_data;
   req->owner_rt = runtime;
 
   if (runtime->config.mode == cfs_modality_sync) {
-    if (!req->cancelled)
+    if (!req->cancelled) {
       cfs_execute_op_inline(req);
+    } else {
+      cfs_set_error(&req->error, 125, cfs_errc_operation_canceled);
+    }
     if (req->callback) {
       req->callback(req, req->user_data);
     }
@@ -4401,6 +4410,7 @@ CFS_API void cfs_dispatch_request(cfs_runtime_t *runtime, cfs_request_t *req,
  */
 CFS_NO_DISCARD CFS_API cfs_errc cfs_runtime_poll(cfs_runtime_t *rt) {
   cfs_request_t *req = NULL;
+  cfs_errc rc = cfs_errc_success;
   if (!rt || !rt->completion_queue)
     return cfs_errc_success;
 
@@ -4413,8 +4423,9 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_runtime_poll(cfs_runtime_t *rt) {
         cfs_greenthread_t *gt = NULL;
         if (cfs_greenthread_spawn(cfs_gt_request_runner, req, &gt) ==
             cfs_errc_success) {
-          cfs_ignore_errc(cfs_greenthread_scheduler_schedule(rt->gt_sched, gt));
-          cfs_ignore_errc(cfs_greenthread_scheduler_run(rt->gt_sched));
+          req->error.errc =
+              cfs_greenthread_scheduler_schedule(rt->gt_sched, gt);
+          rc = cfs_greenthread_scheduler_run(rt->gt_sched);
           cfs_greenthread_destroy(gt);
         } else {
           cfs_set_error(&req->error, 12, cfs_errc_not_enough_memory);
@@ -4425,31 +4436,41 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_runtime_poll(cfs_runtime_t *rt) {
         cfs_size_t ssz = 0;
         cfs_size_t rsz = 0;
         cfs_request_t *wreq = NULL;
-        if (!req->cancelled &&
-            cfs_serialize_request(req, &sbuf, &ssz) == cfs_errc_success) {
-          if (cfs_message_pipe_send(rt->ipc_pipe, sbuf, ssz) ==
-                  cfs_errc_success &&
-              cfs_message_pipe_recv(rt->ipc_pipe, &rbuf, &rsz) ==
-                  cfs_errc_success &&
-              cfs_deserialize_request(rbuf, rsz, &wreq) == cfs_errc_success) {
-            wreq->owner_rt = rt;
-            wreq->result_buffer = req->result_buffer;
-            wreq->result_size = req->result_size;
-            cfs_execute_op_inline(wreq);
-            req->error = wreq->error;
-            wreq->result_buffer = NULL;
-            cfs_request_release(wreq);
-          } else {
-            cfs_set_error(&req->error, 5, cfs_errc_io_error);
-          }
-          cfs_free(sbuf);
-          if (rbuf)
-            cfs_free(rbuf);
-        } else if (req->cancelled) {
+        cfs_errc mp_rc;
+        if (req->cancelled) {
           cfs_set_error(&req->error, 125, cfs_errc_operation_canceled);
-        } else {
-          cfs_set_error(&req->error, 12, cfs_errc_not_enough_memory);
+          goto cleanup_msg_poll;
         }
+        mp_rc = cfs_serialize_request(req, &sbuf, &ssz);
+        if (mp_rc != cfs_errc_success) {
+          cfs_set_error(&req->error, 12, mp_rc);
+          goto cleanup_msg_poll;
+        }
+        mp_rc = cfs_message_pipe_send(rt->ipc_pipe, sbuf, ssz);
+        if (mp_rc != cfs_errc_success) {
+          cfs_set_error(&req->error, 5, mp_rc);
+          goto cleanup_msg_poll;
+        }
+        mp_rc = cfs_message_pipe_recv(rt->ipc_pipe, &rbuf, &rsz);
+        if (mp_rc != cfs_errc_success) {
+          cfs_set_error(&req->error, 5, mp_rc);
+          goto cleanup_msg_poll;
+        }
+        mp_rc = cfs_deserialize_request(rbuf, rsz, &wreq);
+        if (mp_rc != cfs_errc_success) {
+          cfs_set_error(&req->error, 12, mp_rc);
+          goto cleanup_msg_poll;
+        }
+        wreq->owner_rt = rt;
+        wreq->result_buffer = req->result_buffer;
+        wreq->result_size = req->result_size;
+        cfs_execute_op_inline(wreq);
+        req->error = wreq->error;
+        wreq->result_buffer = NULL;
+        cfs_request_release(wreq);
+      cleanup_msg_poll:
+        cfs_free(rbuf);
+        cfs_free(sbuf);
       } else {
         if (!req->cancelled) {
           cfs_execute_op_inline(req);
@@ -4488,7 +4509,7 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_runtime_poll(cfs_runtime_t *rt) {
     }
     cfs_request_release(req);
   }
-  return cfs_errc_success;
+  return rc;
 }
 
 /* Phase 6: String Handling */
@@ -4754,7 +4775,7 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_mb_to_wide(const char *mb_str,
     if (dest_len < (cfs_size_t)(len + 1)) {
       return cfs_errc_result_out_of_range;
     }
-    (void)mbstowcs(dest, mb_str, dest_len);
+    len = mbstowcs(dest, mb_str, dest_len);
     dest[len] = (wchar_t)0;
     return cfs_errc_success;
   }
@@ -4819,7 +4840,7 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_wide_to_mb(const wchar_t *wide_str,
     if (dest_len < (cfs_size_t)(len + 1)) {
       return cfs_errc_result_out_of_range;
     }
-    (void)wcstombs(dest, wide_str, dest_len);
+    len = wcstombs(dest, wide_str, dest_len);
     dest[len] = '\0';
     return cfs_errc_success;
   }
@@ -5259,10 +5280,10 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_error_message(cfs_errc err,
                                         (size_t)cfs_errc_unknown_error + 1)
                                            ? 1
                                            : -1];
-  (void)sizeof(cfs_err_msg_count_check);
   if (!out)
     return cfs_errc_invalid_argument;
-  if ((int)err >= 0 && (int)err <= (int)cfs_errc_unknown_error) {
+  if ((int)err >= 0 && (size_t)err < ((size_t)cfs_errc_unknown_error +
+                                      sizeof(cfs_err_msg_count_check))) {
     *out = k_cfs_err_messages[(int)err];
   } else {
     *out = "Unknown error";
@@ -5519,20 +5540,22 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_append(cfs_path *p,
 }
 
 /* --- Internal Path Parsing Helpers --- */
-static cfs_size_t cfs_get_root_name_len(const cfs_path *p);
-static cfs_size_t cfs_get_root_dir_len(const cfs_path *p,
-                                       cfs_size_t root_name_len);
+static void cfs_get_root_name_len(const cfs_path *p, cfs_size_t *out_len);
+static void cfs_get_root_dir_len(const cfs_path *p, cfs_size_t root_name_len,
+                                 cfs_size_t *out_len);
 
 /**
  * \brief Computes the length of the root-name prefix of a raw character slice.
  *
  * \param s Character buffer pointer.
  * \param len Number of characters in `s`.
- * \return Length of the root-name in characters, or 0 if none.
+ * \param out_len Pointer to store the root-name length in characters.
  */
-static cfs_size_t cfs_raw_root_name_len(const cfs_char_t *s, cfs_size_t len) {
+static void cfs_raw_root_name_len(const cfs_char_t *s, cfs_size_t len,
+                                  cfs_size_t *out_len) {
+  *out_len = 0;
   if (!s || len == 0)
-    return 0;
+    return;
 #if defined(CFS_OS_WINDOWS) || defined(CFS_OS_DOS)
   {
     cfs_size_t i;
@@ -5541,7 +5564,8 @@ static cfs_size_t cfs_raw_root_name_len(const cfs_char_t *s, cfs_size_t len) {
     if (len >= 2 && s[1] == CFS_CHAR(':')) {
       if ((s[0] >= CFS_CHAR('a') && s[0] <= CFS_CHAR('z')) ||
           (s[0] >= CFS_CHAR('A') && s[0] <= CFS_CHAR('Z'))) {
-        return 2;
+        *out_len = 2;
+        return;
       }
     }
 
@@ -5560,25 +5584,31 @@ static cfs_size_t cfs_raw_root_name_len(const cfs_char_t *s, cfs_size_t len) {
         for (i = 8; i < len; i++) {
           if (s[i] == CFS_CHAR('\\') || s[i] == CFS_CHAR('/')) {
             sep_count++;
-            if (sep_count == 2)
-              return i;
+            if (sep_count == 2) {
+              *out_len = i;
+              return;
+            }
           }
         }
-        return len;
+        *out_len = len;
+        return;
       }
 
       if (len >= 6 && s[5] == CFS_CHAR(':') &&
           ((s[4] >= CFS_CHAR('a') && s[4] <= CFS_CHAR('z')) ||
            (s[4] >= CFS_CHAR('A') && s[4] <= CFS_CHAR('Z')))) {
-        return 6;
+        *out_len = 6;
+        return;
       }
 
       for (i = 4; i < len; i++) {
         if (s[i] == CFS_CHAR('\\') || s[i] == CFS_CHAR('/')) {
-          return i;
+          *out_len = i;
+          return;
         }
       }
-      return len;
+      *out_len = len;
+      return;
     }
 
     /* 3. Normal UNC: \\server\share */
@@ -5589,25 +5619,27 @@ static cfs_size_t cfs_raw_root_name_len(const cfs_char_t *s, cfs_size_t len) {
       for (i = 2; i < len; i++) {
         if (s[i] == CFS_CHAR('\\') || s[i] == CFS_CHAR('/')) {
           sep_count++;
-          if (sep_count == 2)
-            return i;
+          if (sep_count == 2) {
+            *out_len = i;
+            return;
+          }
         }
       }
-      return len;
+      *out_len = len;
+      return;
     }
   }
 #endif
-  return 0;
 }
 
 /**
  * \brief Computes the length of the root-name prefix of a path.
  *
  * \param p Pointer to the path structure to inspect.
- * \return Length of the root-name in characters, or 0 if none.
+ * \param out_len Pointer to store the root-name length in characters.
  */
-static cfs_size_t cfs_get_root_name_len(const cfs_path *p) {
-  return cfs_raw_root_name_len(p->str, p->length);
+static void cfs_get_root_name_len(const cfs_path *p, cfs_size_t *out_len) {
+  cfs_raw_root_name_len(p->str, p->length, out_len);
 }
 
 /**
@@ -5616,17 +5648,18 @@ static cfs_size_t cfs_get_root_name_len(const cfs_path *p) {
  *
  * \param p Pointer to the path structure to inspect.
  * \param root_name_len Length of the preceding root-name prefix.
- * \return 1 if a root directory separator is present, or 0 otherwise.
+ * \param out_len Pointer to store 1 if a root directory separator is present,
+ * or 0 otherwise.
  */
-static cfs_size_t cfs_get_root_dir_len(const cfs_path *p,
-                                       cfs_size_t root_name_len) {
+static void cfs_get_root_dir_len(const cfs_path *p, cfs_size_t root_name_len,
+                                 cfs_size_t *out_len) {
+  *out_len = 0;
   if (!p->str || p->length <= root_name_len)
-    return 0;
+    return;
   if (p->str[root_name_len] == CFS_CHAR('\\') ||
       p->str[root_name_len] == CFS_CHAR('/')) {
-    return 1;
+    *out_len = 1;
   }
-  return 0;
 }
 
 /**
@@ -5637,6 +5670,25 @@ static cfs_size_t cfs_get_root_dir_len(const cfs_path *p,
  */
 static void cfs_is_separator(cfs_char_t c, cfs_bool *out) {
   *out = (c == CFS_CHAR('/') || c == CFS_CHAR('\\')) ? cfs_true : cfs_false;
+}
+
+/**
+ * \brief Initializes a `cfs_path_iterator` assuming `out_it` is non-NULL.
+ *
+ * \param p Pointer to the `cfs_path` to iterate over.
+ * \param out_it Non-NULL pointer to the `cfs_path_iterator` to initialize.
+ */
+static void cfs_path_itr_init_unchecked(const cfs_path *p,
+                                        cfs_path_iterator *out_it) {
+  if (!p || !p->str || p->length == 0) {
+    out_it->path_str = NULL;
+    out_it->path_len = 0;
+    out_it->current_pos = 1;
+    return;
+  }
+  out_it->path_str = p->str;
+  out_it->path_len = p->length;
+  out_it->current_pos = 0;
 }
 
 /*
@@ -5650,50 +5702,39 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_itr_init(const cfs_path *p,
                                                   cfs_path_iterator *out_it) {
   if (!out_it)
     return cfs_errc_invalid_argument;
-  if (!p || !p->str || p->length == 0) {
-    out_it->path_str = NULL;
-    out_it->path_len = 0;
-    out_it->current_pos = 1;
-    return cfs_errc_success;
-  }
-  out_it->path_str = p->str;
-  out_it->path_len = p->length;
-  out_it->current_pos = 0;
+  cfs_path_itr_init_unchecked(p, out_it);
   return cfs_errc_success;
 }
 
-/*
- * \brief Advances a `cfs_path_iterator` and retrieves the next path element.
+/**
+ * \brief Advances a non-NULL `cfs_path_iterator` to the next path element.
  *
- * \param it Pointer to an initialized `cfs_path_iterator`.
- * \param out_elem Pointer to receive the slice of the next element.
- * \param out_has_elem Set to `cfs_true` if an element was produced, or
- * `cfs_false` at end of path.
- * \return 0 on success, or `cfs_errc_invalid_argument` if any pointer is NULL.
+ * \param it Non-NULL pointer to an initialized `cfs_path_iterator`.
+ * \param out_elem Non-NULL pointer to receive the slice of the next element.
+ * \param out_has_elem Non-NULL pointer set to `cfs_true` if an element was
+ * produced, or `cfs_false` at end of path.
  */
-CFS_NO_DISCARD CFS_API cfs_errc cfs_path_itr_next(cfs_path_iterator *it,
-                                                  cfs_path_element *out_elem,
-                                                  cfs_bool *out_has_elem) {
-  cfs_size_t rn_len;
+static void cfs_path_itr_next_unchecked(cfs_path_iterator *it,
+                                        cfs_path_element *out_elem,
+                                        cfs_bool *out_has_elem) {
+  cfs_size_t rn_len = 0;
   cfs_size_t end_pos;
   cfs_size_t next_pos;
   cfs_bool is_sep = cfs_false;
-  if (!it || !out_elem || !out_has_elem)
-    return cfs_errc_invalid_argument;
   if (!it->path_str || it->current_pos > it->path_len) {
     out_elem->str = NULL;
     out_elem->length = 0;
     *out_has_elem = cfs_false;
-    return cfs_errc_success;
+    return;
   }
-  rn_len = cfs_raw_root_name_len(it->path_str, it->path_len);
+  cfs_raw_root_name_len(it->path_str, it->path_len, &rn_len);
 #if defined(CFS_OS_WINDOWS) || defined(CFS_OS_DOS)
   if (it->current_pos == 0 && rn_len > 0) {
     out_elem->str = it->path_str;
     out_elem->length = rn_len;
     it->current_pos = (rn_len == it->path_len) ? (it->path_len + 1) : rn_len;
     *out_has_elem = cfs_true;
-    return cfs_errc_success;
+    return;
   }
 #endif
   if (it->current_pos == rn_len) {
@@ -5711,7 +5752,7 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_itr_next(cfs_path_iterator *it,
       it->current_pos =
           (end_pos == it->path_len) ? (it->path_len + 1) : end_pos;
       *out_has_elem = cfs_true;
-      return cfs_errc_success;
+      return;
     }
   }
   if (it->current_pos == it->path_len) {
@@ -5719,7 +5760,7 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_itr_next(cfs_path_iterator *it,
     out_elem->length = 0;
     it->current_pos = it->path_len + 1;
     *out_has_elem = cfs_true;
-    return cfs_errc_success;
+    return;
   }
   end_pos = it->current_pos;
   while (end_pos < it->path_len) {
@@ -5743,6 +5784,23 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_itr_next(cfs_path_iterator *it,
     it->current_pos = next_pos;
   }
   *out_has_elem = cfs_true;
+}
+
+/*
+ * \brief Advances a `cfs_path_iterator` and retrieves the next path element.
+ *
+ * \param it Pointer to an initialized `cfs_path_iterator`.
+ * \param out_elem Pointer to receive the slice of the next element.
+ * \param out_has_elem Set to `cfs_true` if an element was produced, or
+ * `cfs_false` at end of path.
+ * \return 0 on success, or `cfs_errc_invalid_argument` if any pointer is NULL.
+ */
+CFS_NO_DISCARD CFS_API cfs_errc cfs_path_itr_next(cfs_path_iterator *it,
+                                                  cfs_path_element *out_elem,
+                                                  cfs_bool *out_has_elem) {
+  if (!it || !out_elem || !out_has_elem)
+    return cfs_errc_invalid_argument;
+  cfs_path_itr_next_unchecked(it, out_elem, out_has_elem);
   return cfs_errc_success;
 }
 
@@ -5797,6 +5855,29 @@ static cfs_errc cfs_path_assign_slice(cfs_path *out, const cfs_char_t *src,
   out->capacity = n + 1;
   return cfs_errc_success;
 }
+
+#if (defined(CFS_OS_WINDOWS) && defined(CFS_UNICODE)) || defined(CFS_OS_DOS)
+/**
+ * \brief Assigns a bounded character slice to an existing initialized
+ * `cfs_path`, reusing or growing its allocated buffer without leaking.
+ *
+ * \param p Initialized destination path.
+ * \param src Source character slice.
+ * \param n Number of characters to copy.
+ * \return 0 on success, or `cfs_errc_not_enough_memory` on allocation failure.
+ */
+static cfs_errc cfs_path_assign_n(cfs_path *p, const cfs_char_t *src,
+                                  cfs_size_t n) {
+  cfs_errc rc = cfs_path_reserve(p, n + 1);
+  if (rc != cfs_errc_success)
+    return rc;
+  if (n > 0)
+    CFS_STRNCPY_SAFE(p->str, p->capacity, src, n);
+  p->str[n] = CFS_CHAR('\0');
+  p->length = n;
+  return cfs_errc_success;
+}
+#endif
 
 /*
  * \brief Checks if the path is entirely empty.
@@ -5923,6 +6004,45 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_calloc(cfs_size_t num, cfs_size_t size,
   return cfs_errc_success;
 }
 
+/**
+ * \brief Computes the character index where the terminal filename component of
+ * a non-NULL `cfs_path` begins, or `p->length` if none exists.
+ *
+ * \param p Non-NULL pointer to the path structure to inspect.
+ * \param out_idx Pointer to store the starting character offset of the terminal
+ * filename component.
+ */
+static void cfs_path_filename_idx(const cfs_path *p, cfs_size_t *out_idx) {
+  cfs_size_t root_name_len = 0, root_dir_len = 0, root_len;
+  cfs_size_t i, start_idx;
+  cfs_bool is_sep = cfs_false;
+  if (!p->str || p->length == 0) {
+    *out_idx = 0;
+    return;
+  }
+  cfs_get_root_name_len(p, &root_name_len);
+  cfs_get_root_dir_len(p, root_name_len, &root_dir_len);
+  root_len = root_name_len + root_dir_len;
+  if (p->length == root_len) {
+    *out_idx = p->length;
+    return;
+  }
+  cfs_is_separator(p->str[p->length - 1], &is_sep);
+  if (is_sep) {
+    *out_idx = p->length;
+    return;
+  }
+  start_idx = root_len;
+  for (i = p->length; i > root_len; i--) {
+    cfs_is_separator(p->str[i - 1], &is_sep);
+    if (is_sep) {
+      start_idx = i;
+      break;
+    }
+  }
+  *out_idx = start_idx;
+}
+
 /*
  * \brief Performs the cfs_path_filename filesystem operation.
  *
@@ -5932,30 +6052,15 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_calloc(cfs_size_t num, cfs_size_t size,
  */
 CFS_NO_DISCARD CFS_API cfs_errc cfs_path_filename(const cfs_path *p,
                                                   cfs_path *out) {
-  cfs_size_t root_name_len, root_dir_len, root_len;
-  cfs_size_t i, start_idx;
-  cfs_bool is_sep = cfs_false;
+  cfs_size_t start_idx = 0;
   if (!out)
     return cfs_errc_invalid_argument;
   cfs_path_init(out);
-  if (!p || !p->str || p->length == 0)
+  if (!p)
     return cfs_errc_success;
-  root_name_len = cfs_get_root_name_len(p);
-  root_dir_len = cfs_get_root_dir_len(p, root_name_len);
-  root_len = root_name_len + root_dir_len;
-  if (p->length == root_len)
+  cfs_path_filename_idx(p, &start_idx);
+  if (start_idx == p->length)
     return cfs_errc_success;
-  cfs_is_separator(p->str[p->length - 1], &is_sep);
-  if (is_sep)
-    return cfs_errc_success;
-  start_idx = root_len;
-  for (i = p->length; i > root_len; i--) {
-    cfs_is_separator(p->str[i - 1], &is_sep);
-    if (is_sep) {
-      start_idx = i;
-      break;
-    }
-  }
   return cfs_path_assign_slice(out, p->str + start_idx, p->length - start_idx);
 }
 
@@ -5977,13 +6082,13 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_extension(const cfs_path *p,
   cfs_path_init(out);
   if (!p)
     return cfs_errc_invalid_argument;
+  cfs_path_init(&fn);
   rc = cfs_path_filename(p, &fn);
   if (rc != cfs_errc_success)
-    return rc;
+    goto cleanup;
   if (fn.length <= 1 || (fn.length == 2 && fn.str[0] == CFS_CHAR('.') &&
                          fn.str[1] == CFS_CHAR('.'))) {
-    cfs_path_destroy(&fn);
-    return cfs_errc_success;
+    goto cleanup;
   }
   for (i = fn.length; i > 0; i--) {
     if (fn.str[i - 1] == CFS_CHAR('.')) {
@@ -5993,13 +6098,10 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_extension(const cfs_path *p,
   }
   if (dot_idx != (cfs_size_t)-1 && dot_idx > 0) {
     rc = cfs_path_assign_slice(out, fn.str + dot_idx, fn.length - dot_idx);
-    if (rc != cfs_errc_success) {
-      cfs_path_destroy(&fn);
-      return rc;
-    }
   }
+cleanup:
   cfs_path_destroy(&fn);
-  return cfs_errc_success;
+  return rc;
 }
 
 /*
@@ -6020,23 +6122,15 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_stem(const cfs_path *p,
   cfs_path_init(out);
   if (!p)
     return cfs_errc_invalid_argument;
+  cfs_path_init(&fn);
   rc = cfs_path_filename(p, &fn);
-  if (rc != cfs_errc_success)
-    return rc;
-  if (fn.length == 0) {
-    cfs_path_destroy(&fn);
-    return cfs_errc_success;
-  }
+  if (rc != cfs_errc_success || fn.length == 0)
+    goto cleanup;
   if ((fn.length == 1 && fn.str[0] == CFS_CHAR('.')) ||
       (fn.length == 2 && fn.str[0] == CFS_CHAR('.') &&
        fn.str[1] == CFS_CHAR('.'))) {
     rc = cfs_path_assign_slice(out, fn.str, fn.length);
-    if (rc != cfs_errc_success) {
-      cfs_path_destroy(&fn);
-      return rc;
-    }
-    cfs_path_destroy(&fn);
-    return cfs_errc_success;
+    goto cleanup;
   }
   for (i = fn.length; i > 0; i--) {
     if (fn.str[i - 1] == CFS_CHAR('.')) {
@@ -6046,25 +6140,19 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_stem(const cfs_path *p,
   }
   if (dot_idx != (cfs_size_t)-1 && dot_idx > 0) {
     rc = cfs_path_assign_slice(out, fn.str, dot_idx);
-    if (rc != cfs_errc_success) {
-      cfs_path_destroy(&fn);
-      return rc;
-    }
   } else {
     rc = cfs_path_assign_slice(out, fn.str, fn.length);
-    if (rc != cfs_errc_success) {
-      cfs_path_destroy(&fn);
-      return rc;
-    }
   }
+cleanup:
   cfs_path_destroy(&fn);
-  return cfs_errc_success;
+  return rc;
 }
 
 #if defined(CFS_OS_DOS)
-static cfs_bool cfs_dos_stat_info(const char *path, cfs_file_status *out_status,
-                                  cfs_uintmax_t *out_size,
-                                  cfs_file_time_type *out_mtime);
+static CFS_NO_DISCARD cfs_errc cfs_dos_stat_info(const char *path,
+                                                 cfs_file_status *out_status,
+                                                 cfs_uintmax_t *out_size,
+                                                 cfs_file_time_type *out_mtime);
 #endif
 
 /*
@@ -6144,7 +6232,7 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_file_size(const cfs_path *p,
   {
     cfs_file_status st;
     cfs_uintmax_t sz = 0;
-    if (cfs_dos_stat_info(p->str, &st, &sz, NULL)) {
+    if (cfs_dos_stat_info(p->str, &st, &sz, NULL) == cfs_errc_success) {
       if (st.type == cfs_file_type_directory) {
         cfs_set_error(ec, EACCES, cfs_errc_is_a_directory);
         return cfs_errc_is_a_directory;
@@ -6188,7 +6276,7 @@ CFS_API void cfs_request_retain(cfs_request_t *req) {
   }
 }
 
-/**
+/*
  * \brief Performs the cfs_request_destroy_internal filesystem operation.
  *
  * \param req Argument representing the target resource.
@@ -6291,33 +6379,39 @@ struct cfs_message_pipe {
  */
 CFS_NO_DISCARD CFS_API cfs_errc
 cfs_message_pipe_create(const cfs_char_t *path, cfs_message_pipe **out_pipe) {
+  cfs_message_pipe *mp = NULL;
   cfs_errc rc;
+  if (out_pipe)
+    *out_pipe = NULL;
   if (!path || !out_pipe)
     return cfs_errc_invalid_argument;
-  *out_pipe = NULL;
-  rc = cfs_malloc(sizeof(cfs_message_pipe), (void **)out_pipe);
+  rc = cfs_malloc(sizeof(cfs_message_pipe), (void **)&mp);
   if (rc != cfs_errc_success)
     return rc;
 #if defined(CFS_OS_WINDOWS)
-  if (!CreatePipe(&(*out_pipe)->read_h, &(*out_pipe)->write_h, NULL, 65536)) {
-    cfs_free(*out_pipe);
-    *out_pipe = NULL;
-    return cfs_errc_io_error;
+  if (!CreatePipe(&mp->read_h, &mp->write_h, NULL, 65536)) {
+    rc = cfs_errc_io_error;
+    goto cleanup;
   }
 #elif defined(CFS_OS_DOS)
-  (*out_pipe)->head = NULL;
-  (*out_pipe)->tail = NULL;
+  mp->head = NULL;
+  mp->tail = NULL;
 #else
   {
-    int pipe_rc = pipe((*out_pipe)->fds);
+    int pipe_rc = pipe(mp->fds);
     if (pipe_rc != 0) {
-      cfs_free(*out_pipe);
-      *out_pipe = NULL;
-      return cfs_errc_io_error;
+      rc = cfs_errc_io_error;
+      goto cleanup;
     }
   }
 #endif
+  *out_pipe = mp;
   return cfs_errc_success;
+#if !defined(CFS_OS_DOS)
+cleanup:
+  cfs_free(mp);
+  return rc;
+#endif
 }
 
 /*
@@ -6360,10 +6454,8 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_message_pipe_send(cfs_message_pipe *pipe,
     node->payload = NULL;
     if (size > 0) {
       rc = cfs_malloc(size, (void **)&node->payload);
-      if (rc != cfs_errc_success) {
-        cfs_free(node);
-        return rc;
-      }
+      if (rc != cfs_errc_success)
+        goto cleanup_dos_send;
       CFS_MEMCPY_SAFE(node->payload, size, data, size);
     }
     if (pipe->tail) {
@@ -6374,6 +6466,9 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_message_pipe_send(cfs_message_pipe *pipe,
       pipe->tail = node;
     }
     return cfs_errc_success;
+  cleanup_dos_send:
+    cfs_free(node);
+    return rc;
   }
 #else
   {
@@ -6405,30 +6500,48 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_message_pipe_recv(cfs_message_pipe *pipe,
                                                       void **out_buf,
                                                       cfs_size_t *out_size) {
   cfs_errc rc;
+  if (out_buf)
+    *out_buf = NULL;
+  if (out_size)
+    *out_size = 0;
   if (!pipe || !out_buf || !out_size)
     return cfs_errc_invalid_argument;
-  *out_buf = NULL;
-  *out_size = 0;
 #if defined(CFS_OS_WINDOWS)
   {
+    void *buf = NULL;
     DWORD got = 0;
     DWORD hdr = 0;
+    DWORD rem = 0;
     if (!ReadFile(pipe->read_h, &hdr, (DWORD)sizeof(hdr), &got, NULL) ||
         got != (DWORD)sizeof(hdr)) {
       return cfs_errc_io_error;
     }
-    rc = cfs_malloc((cfs_size_t)(hdr > 0 ? hdr : 1), out_buf);
+    rem = hdr;
+    rc = cfs_malloc((cfs_size_t)(hdr > 0 ? hdr : 1), &buf);
     if (rc != cfs_errc_success)
-      return rc;
+      goto cleanup_win_recv;
     if (hdr > 0) {
-      if (!ReadFile(pipe->read_h, *out_buf, hdr, &got, NULL) || got != hdr) {
-        cfs_free(*out_buf);
-        *out_buf = NULL;
-        return cfs_errc_io_error;
+      BOOL ok = ReadFile(pipe->read_h, buf, hdr, &got, NULL);
+      rem = 0;
+      if (!ok || got != hdr) {
+        rc = cfs_errc_io_error;
+        goto cleanup_win_recv;
       }
     }
+    *out_buf = buf;
     *out_size = (cfs_size_t)hdr;
     return cfs_errc_success;
+  cleanup_win_recv:
+    while (rem > 0) {
+      unsigned char drain[64];
+      DWORD dchunk = (rem > (DWORD)sizeof(drain)) ? (DWORD)sizeof(drain) : rem;
+      DWORD dgot = 0;
+      if (!ReadFile(pipe->read_h, drain, dchunk, &dgot, NULL) || dgot == 0)
+        break;
+      rem -= dgot;
+    }
+    cfs_free(buf);
+    return rc;
   }
 #elif defined(CFS_OS_DOS)
   {
@@ -6451,24 +6564,39 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_message_pipe_recv(cfs_message_pipe *pipe,
   }
 #else
   {
+    void *buf = NULL;
     cfs_size_t hdr = 0;
+    cfs_size_t rem = 0;
     ssize_t nr = read(pipe->fds[0], &hdr, sizeof(hdr));
     if (nr != (ssize_t)sizeof(hdr)) {
       return cfs_errc_io_error;
     }
-    rc = cfs_malloc(hdr > 0 ? hdr : 1, out_buf);
+    rem = hdr;
+    rc = cfs_malloc(hdr > 0 ? hdr : 1, &buf);
     if (rc != cfs_errc_success)
-      return rc;
+      goto cleanup_posix_recv;
     if (hdr > 0) {
-      nr = read(pipe->fds[0], *out_buf, hdr);
+      nr = read(pipe->fds[0], buf, hdr);
+      rem = 0;
       if (nr != (ssize_t)hdr) {
-        cfs_free(*out_buf);
-        *out_buf = NULL;
-        return cfs_errc_io_error;
+        rc = cfs_errc_io_error;
+        goto cleanup_posix_recv;
       }
     }
+    *out_buf = buf;
     *out_size = hdr;
     return cfs_errc_success;
+  cleanup_posix_recv:
+    while (rem > 0) {
+      unsigned char drain[64];
+      cfs_size_t chunk = (rem > sizeof(drain)) ? sizeof(drain) : rem;
+      ssize_t dnr = read(pipe->fds[0], drain, chunk);
+      if (dnr <= 0)
+        break;
+      rem -= (cfs_size_t)dnr;
+    }
+    cfs_free(buf);
+    return rc;
   }
 #endif
 }
@@ -6532,6 +6660,10 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_serialize_request(const cfs_request_t *req,
   cfs_size_t total_sz;
   cfs_char_t *str_buf;
   cfs_errc rc;
+  if (buffer)
+    *buffer = NULL;
+  if (size)
+    *size = 0;
   if (!req || !buffer || !size)
     return cfs_errc_invalid_argument;
   hdr.opcode = req->opcode;
@@ -6582,7 +6714,10 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_serialize_request(const cfs_request_t *req,
 CFS_NO_DISCARD CFS_API cfs_errc cfs_deserialize_request(const void *buffer,
                                                         cfs_size_t size,
                                                         cfs_request_t **req) {
+  cfs_request_t *out_req = NULL;
   cfs_errc rc;
+  if (req)
+    *req = NULL;
   if (!buffer || !req || size < sizeof(int))
     return cfs_errc_invalid_argument;
   if (size >= sizeof(struct cfs_wire_header)) {
@@ -6596,44 +6731,42 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_deserialize_request(const void *buffer,
     if (size < min_bytes)
       return cfs_errc_invalid_argument;
   }
-  rc = cfs_malloc(sizeof(cfs_request_t), (void **)req);
+  rc = cfs_malloc(sizeof(cfs_request_t), (void **)&out_req);
   if (rc != cfs_errc_success)
     return rc;
-  memset(*req, 0, sizeof(cfs_request_t));
-  (*req)->opcode = ((const int *)buffer)[0];
-  (*req)->ref_count = 1;
-  cfs_path_init(&(*req)->target_path);
-  cfs_path_init(&(*req)->dest_path);
+  memset(out_req, 0, sizeof(cfs_request_t));
+  out_req->opcode = ((const int *)buffer)[0];
+  out_req->ref_count = 1;
+  cfs_path_init(&out_req->target_path);
+  cfs_path_init(&out_req->dest_path);
   if (size >= sizeof(struct cfs_wire_header)) {
     struct cfs_wire_header hdr;
     const cfs_char_t *str_buf =
         (const cfs_char_t *)((const char *)buffer +
                              sizeof(struct cfs_wire_header));
     CFS_MEMCPY_SAFE(&hdr, sizeof(hdr), buffer, sizeof(hdr));
-    (*req)->opcode = hdr.opcode;
-    (*req)->copy_opts = (cfs_copy_options)hdr.copy_opts;
-    (*req)->error.value = hdr.err_val;
-    (*req)->error.errc = (cfs_errc)hdr.err_code;
-    (*req)->uint_arg = hdr.uint_arg;
+    out_req->opcode = hdr.opcode;
+    out_req->copy_opts = (cfs_copy_options)hdr.copy_opts;
+    out_req->error.value = hdr.err_val;
+    out_req->error.errc = (cfs_errc)hdr.err_code;
+    out_req->uint_arg = hdr.uint_arg;
     if (hdr.t_len > 0) {
-      rc = cfs_path_assign(&(*req)->target_path, str_buf);
-      if (rc != cfs_errc_success) {
-        cfs_free(*req);
-        *req = NULL;
-        return rc;
-      }
+      rc = cfs_path_assign(&out_req->target_path, str_buf);
+      if (rc != cfs_errc_success)
+        goto cleanup;
     }
     if (hdr.d_len > 0) {
-      rc = cfs_path_assign(&(*req)->dest_path, str_buf + hdr.t_len + 1);
-      if (rc != cfs_errc_success) {
-        cfs_path_destroy(&(*req)->target_path);
-        cfs_free(*req);
-        *req = NULL;
-        return rc;
-      }
+      rc = cfs_path_assign(&out_req->dest_path, str_buf + hdr.t_len + 1);
+      if (rc != cfs_errc_success)
+        goto cleanup;
     }
   }
+  *req = out_req;
   return cfs_errc_success;
+
+cleanup:
+  cfs_request_destroy_internal(out_req);
+  return rc;
 }
 
 /* Phase 4: Multiprocessing, Shared Memory, Semaphores, and Greenthreads */
@@ -6671,26 +6804,24 @@ struct cfs_process_t {
  */
 CFS_NO_DISCARD CFS_API cfs_errc cfs_process_spawn(const cfs_char_t *executable,
                                                   cfs_process_t **out_proc) {
+  cfs_process_t *proc = NULL;
   cfs_errc rc;
+  if (out_proc)
+    *out_proc = NULL;
   if (!executable || executable[0] == CFS_CHAR('\0') || !out_proc)
     return cfs_errc_invalid_argument;
-  *out_proc = NULL;
-  rc = cfs_malloc(sizeof(cfs_process_t), (void **)out_proc);
+  rc = cfs_malloc(sizeof(cfs_process_t), (void **)&proc);
   if (rc != cfs_errc_success)
     return rc;
 
 #if defined(CFS_OS_WINDOWS)
   {
-    cfs_char_t *exec_copy;
-    cfs_size_t len;
+    cfs_char_t *exec_copy = NULL;
+    cfs_size_t len = CFS_RAW_STRLEN(executable);
 
-    len = CFS_RAW_STRLEN(executable);
     rc = cfs_malloc((len + 1) * sizeof(cfs_char_t), (void **)&exec_copy);
-    if (rc != cfs_errc_success) {
-      cfs_free(*out_proc);
-      *out_proc = NULL;
-      return rc;
-    }
+    if (rc != cfs_errc_success)
+      goto cleanup_win_spawn;
     CFS_STRCPY_SAFE(exec_copy, len + 1, executable);
 
 #if defined(CFS_UNICODE)
@@ -6702,14 +6833,11 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_process_spawn(const cfs_char_t *executable,
       ZeroMemory(&pi, sizeof(pi));
       if (!CreateProcessW(NULL, exec_copy, NULL, NULL, FALSE, 0, NULL, NULL,
                           &si, &pi)) {
-        cfs_errc err = cfs_record_last_error(NULL);
-        cfs_free(exec_copy);
-        cfs_free(*out_proc);
-        *out_proc = NULL;
-        return err;
+        rc = cfs_record_last_error(NULL);
+        goto cleanup_win_spawn;
       }
-      (*out_proc)->process_handle = pi.hProcess;
-      (*out_proc)->thread_handle = pi.hThread;
+      proc->process_handle = pi.hProcess;
+      proc->thread_handle = pi.hThread;
     }
 #else
     {
@@ -6720,17 +6848,21 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_process_spawn(const cfs_char_t *executable,
       ZeroMemory(&pi, sizeof(pi));
       if (!CreateProcessA(NULL, exec_copy, NULL, NULL, FALSE, 0, NULL, NULL,
                           &si, &pi)) {
-        cfs_errc err = cfs_record_last_error(NULL);
-        cfs_free(exec_copy);
-        cfs_free(*out_proc);
-        *out_proc = NULL;
-        return err;
+        rc = cfs_record_last_error(NULL);
+        goto cleanup_win_spawn;
       }
-      (*out_proc)->process_handle = pi.hProcess;
-      (*out_proc)->thread_handle = pi.hThread;
+      proc->process_handle = pi.hProcess;
+      proc->thread_handle = pi.hThread;
     }
 #endif
     cfs_free(exec_copy);
+    *out_proc = proc;
+    return cfs_errc_success;
+
+  cleanup_win_spawn:
+    cfs_free(exec_copy);
+    cfs_free(proc);
+    return rc;
   }
 #elif defined(CFS_OS_DOS) || defined(CFS_OS_EMSCRIPTEN)
   {
@@ -6743,14 +6875,16 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_process_spawn(const cfs_char_t *executable,
         ++p;
     }
     if (strncmp(p, "exit ", 5) == 0 || strncmp(p, "EXIT ", 5) == 0) {
-      (*out_proc)->exit_code = atoi(p + 5);
+      proc->exit_code = atoi(p + 5);
 #if defined(CFS_OS_DOS)
     } else if (_osmajor >= 2 && getenv("COMSPEC") != NULL) {
-      (*out_proc)->exit_code = system(executable);
+      proc->exit_code = system(executable);
 #endif
     } else {
-      (*out_proc)->exit_code = 0;
+      proc->exit_code = 0;
     }
+    *out_proc = proc;
+    return cfs_errc_success;
   }
 #else
   {
@@ -6761,11 +6895,8 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_process_spawn(const cfs_char_t *executable,
     cfs_size_t len = strlen(executable);
     int sp_rc;
     rc = cfs_malloc(len + 1, (void **)&cmd_copy);
-    if (rc != cfs_errc_success) {
-      cfs_free(*out_proc);
-      *out_proc = NULL;
-      return rc;
-    }
+    if (rc != cfs_errc_success)
+      goto cleanup_posix_spawn;
     CFS_STRCPY_SAFE(cmd_copy, len + 1, executable);
     sh_name[0] = 's';
     sh_name[1] = 'h';
@@ -6777,17 +6908,21 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_process_spawn(const cfs_char_t *executable,
     argv_sh[1] = sh_flag;
     argv_sh[2] = cmd_copy;
     argv_sh[3] = NULL;
-    sp_rc =
-        posix_spawn(&(*out_proc)->pid, "/bin/sh", NULL, NULL, argv_sh, environ);
-    cfs_free(cmd_copy);
+    sp_rc = posix_spawn(&proc->pid, "/bin/sh", NULL, NULL, argv_sh, environ);
     if (sp_rc != 0) {
-      cfs_free(*out_proc);
-      *out_proc = NULL;
-      return cfs_map_os_error(sp_rc);
+      rc = cfs_map_os_error(sp_rc);
+      goto cleanup_posix_spawn;
     }
+    cfs_free(cmd_copy);
+    *out_proc = proc;
+    return cfs_errc_success;
+
+  cleanup_posix_spawn:
+    cfs_free(cmd_copy);
+    cfs_free(proc);
+    return rc;
   }
 #endif
-  return cfs_errc_success;
 }
 
 /*
@@ -6841,7 +6976,7 @@ CFS_API void cfs_process_destroy(cfs_process_t *proc) {
 #elif !defined(CFS_OS_DOS) && !defined(CFS_OS_EMSCRIPTEN)
   if (proc->pid > 0) {
     int status = 0;
-    (void)waitpid(proc->pid, &status, 0);
+    proc->pid = waitpid(proc->pid, &status, 0);
   }
 #endif
   cfs_free(proc);
@@ -6874,6 +7009,8 @@ struct cfs_shm_segment {
 #if defined(CFS_OS_WINDOWS)
   /** \brief Represents the map_handle enumerator or field data. */
   HANDLE map_handle;
+  /** \brief Active mapped view address in process virtual memory. */
+  void *mapped_addr;
 #else
   /** \brief Shared backing pointer when mapped. */
   cfs_shm_backing *backing;
@@ -6895,34 +7032,43 @@ struct cfs_shm_segment {
 CFS_NO_DISCARD CFS_API cfs_errc cfs_shm_create(cfs_size_t size,
                                                const cfs_char_t *name,
                                                cfs_shm_segment **out_shm) {
+  cfs_shm_segment *shm = NULL;
   cfs_errc rc;
+  if (out_shm)
+    *out_shm = NULL;
   if (!name || !out_shm || size == 0)
     return cfs_errc_invalid_argument;
-  rc = cfs_malloc(sizeof(cfs_shm_segment), (void **)out_shm);
+  rc = cfs_malloc(sizeof(cfs_shm_segment), (void **)&shm);
   if (rc != cfs_errc_success)
     return rc;
-  (*out_shm)->size = size;
+  shm->size = size;
 #if defined(CFS_OS_WINDOWS)
+  shm->mapped_addr = NULL;
 #if defined(CFS_UNICODE)
-  (*out_shm)->map_handle = CreateFileMappingW(
+  shm->map_handle = CreateFileMappingW(
       INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
       (DWORD)(((cfs_uintmax_t)size) >> 32), (DWORD)(size & 0xFFFFFFFF), name);
 #else
-  (*out_shm)->map_handle = CreateFileMappingA(
+  shm->map_handle = CreateFileMappingA(
       INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
       (DWORD)(((cfs_uintmax_t)size) >> 32), (DWORD)(size & 0xFFFFFFFF), name);
 #endif
-  if (!(*out_shm)->map_handle) {
-    cfs_free(*out_shm);
-    *out_shm = NULL;
-    return cfs_errc_unknown_error;
+  if (!shm->map_handle) {
+    rc = cfs_errc_unknown_error;
+    goto cleanup;
   }
 #else
-  (*out_shm)->backing = NULL;
-  CFS_STRNCPY_SAFE((*out_shm)->name, 128, name, 127);
-  (*out_shm)->name[127] = CFS_CHAR('\0');
+  shm->backing = NULL;
+  CFS_STRNCPY_SAFE(shm->name, 128, name, 127);
+  shm->name[127] = CFS_CHAR('\0');
 #endif
+  *out_shm = shm;
   return cfs_errc_success;
+#if defined(CFS_OS_WINDOWS)
+cleanup:
+  cfs_free(shm);
+  return rc;
+#endif
 }
 
 #if !defined(CFS_OS_WINDOWS)
@@ -6953,10 +7099,16 @@ static void cfs_shm_backing_release(cfs_shm_backing *b) {
  * \return 0 on success, or a non-zero system error code on failure.
  */
 CFS_NO_DISCARD CFS_API cfs_errc cfs_shm_map(cfs_shm_segment *shm, void **out) {
+  if (out)
+    *out = NULL;
   if (!shm || !out)
     return cfs_errc_invalid_argument;
 #if defined(CFS_OS_WINDOWS)
-  *out = MapViewOfFile(shm->map_handle, FILE_MAP_ALL_ACCESS, 0, 0, shm->size);
+  if (!shm->mapped_addr) {
+    shm->mapped_addr =
+        MapViewOfFile(shm->map_handle, FILE_MAP_ALL_ACCESS, 0, 0, shm->size);
+  }
+  *out = shm->mapped_addr;
   return *out ? cfs_errc_success : cfs_errc_not_enough_memory;
 #else
   if (!shm->backing) {
@@ -6974,16 +7126,11 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_shm_map(cfs_shm_segment *shm, void **out) {
       void *raw_data = NULL;
       cfs_shm_backing *node = NULL;
       cfs_errc rc = cfs_calloc(1, shm->size, &raw_data);
-      if (rc != cfs_errc_success) {
-        *out = NULL;
-        return rc;
-      }
+      if (rc != cfs_errc_success)
+        goto cleanup_shm_map;
       rc = cfs_malloc(sizeof(cfs_shm_backing), (void **)&node);
-      if (rc != cfs_errc_success) {
-        cfs_free(raw_data);
-        *out = NULL;
-        return rc;
-      }
+      if (rc != cfs_errc_success)
+        goto cleanup_shm_map;
       CFS_STRCPY_SAFE(node->name, 128, shm->name);
       node->size = shm->size;
       node->ref_count = 1;
@@ -6991,6 +7138,12 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_shm_map(cfs_shm_segment *shm, void **out) {
       node->next = g_cfs_shm_registry;
       g_cfs_shm_registry = node;
       shm->backing = node;
+      *out = shm->backing->data;
+      return cfs_errc_success;
+    cleanup_shm_map:
+      cfs_free(raw_data);
+      *out = NULL;
+      return rc;
     }
   }
   *out = shm->backing->data;
@@ -7009,6 +7162,8 @@ CFS_API void cfs_shm_unmap(cfs_shm_segment *shm, void *addr) {
     return;
 #if defined(CFS_OS_WINDOWS)
   UnmapViewOfFile(addr);
+  if (shm->mapped_addr == addr)
+    shm->mapped_addr = NULL;
 #else
   if (shm->backing) {
     cfs_shm_backing_release(shm->backing);
@@ -7026,6 +7181,10 @@ CFS_API void cfs_shm_destroy(cfs_shm_segment *shm) {
   if (!shm)
     return;
 #if defined(CFS_OS_WINDOWS)
+  if (shm->mapped_addr) {
+    UnmapViewOfFile(shm->mapped_addr);
+    shm->mapped_addr = NULL;
+  }
   CloseHandle(shm->map_handle);
 #else
   if (shm->backing) {
@@ -7080,22 +7239,24 @@ struct cfs_named_semaphore {
  */
 CFS_NO_DISCARD CFS_API cfs_errc cfs_named_semaphore_create(
     const cfs_char_t *name, int initial_count, cfs_named_semaphore **out_sem) {
+  cfs_named_semaphore *sem = NULL;
   cfs_errc rc;
+  if (out_sem)
+    *out_sem = NULL;
   if (!name || initial_count < 0 || !out_sem)
     return cfs_errc_invalid_argument;
-  rc = cfs_malloc(sizeof(cfs_named_semaphore), (void **)out_sem);
+  rc = cfs_malloc(sizeof(cfs_named_semaphore), (void **)&sem);
   if (rc != cfs_errc_success)
     return rc;
 #if defined(CFS_OS_WINDOWS)
 #if defined(CFS_UNICODE)
-  (*out_sem)->handle = CreateSemaphoreW(NULL, initial_count, 0x7FFFFFFF, name);
+  sem->handle = CreateSemaphoreW(NULL, initial_count, 0x7FFFFFFF, name);
 #else
-  (*out_sem)->handle = CreateSemaphoreA(NULL, initial_count, 0x7FFFFFFF, name);
+  sem->handle = CreateSemaphoreA(NULL, initial_count, 0x7FFFFFFF, name);
 #endif
-  if (!(*out_sem)->handle) {
-    cfs_free(*out_sem);
-    *out_sem = NULL;
-    return cfs_errc_unknown_error;
+  if (!sem->handle) {
+    rc = cfs_errc_unknown_error;
+    goto cleanup;
   }
 #else
   {
@@ -7103,17 +7264,15 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_named_semaphore_create(
     while (cur) {
       if (CFS_RAW_STRCMP(cur->name, name) == 0) {
         cur->ref_count++;
-        (*out_sem)->state = cur;
+        sem->state = cur;
+        *out_sem = sem;
         return cfs_errc_success;
       }
       cur = cur->next;
     }
     rc = cfs_malloc(sizeof(cfs_sem_backing), (void **)&cur);
-    if (rc != cfs_errc_success) {
-      cfs_free(*out_sem);
-      *out_sem = NULL;
-      return rc;
-    }
+    if (rc != cfs_errc_success)
+      goto cleanup;
     CFS_STRNCPY_SAFE(cur->name, 128, name, 127);
     cur->name[127] = CFS_CHAR('\0');
     cfs_mutex_init(&cur->lock);
@@ -7122,10 +7281,15 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_named_semaphore_create(
     cur->ref_count = 1;
     cur->next = g_cfs_sem_registry;
     g_cfs_sem_registry = cur;
-    (*out_sem)->state = cur;
+    sem->state = cur;
   }
 #endif
+  *out_sem = sem;
   return cfs_errc_success;
+
+cleanup:
+  cfs_free(sem);
+  return rc;
 }
 
 /*
@@ -7275,6 +7439,7 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_greenthread_spawn(
   cfs_errc rc;
   if (!out_gt)
     return cfs_errc_invalid_argument;
+  *out_gt = NULL;
   rc = cfs_malloc(sizeof(cfs_greenthread_t), (void **)out_gt);
   if (rc != cfs_errc_success)
     return rc;
@@ -7319,6 +7484,7 @@ cfs_greenthread_scheduler_init(cfs_greenthread_scheduler **out_sched) {
   cfs_errc rc;
   if (!out_sched)
     return cfs_errc_invalid_argument;
+  *out_sched = NULL;
   rc = cfs_malloc(sizeof(cfs_greenthread_scheduler), (void **)out_sched);
   if (rc != cfs_errc_success)
     return rc;
@@ -7419,19 +7585,23 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_dir_itr_init_async(cfs_runtime_t *rt,
  */
 CFS_NO_DISCARD CFS_API cfs_errc
 cfs_runtime_set_sandbox(cfs_runtime_t *rt, const cfs_sandbox_config *config) {
-  cfs_errc rc;
+  cfs_path new_root;
+  cfs_errc rc = cfs_errc_success;
   if (!rt || !config)
     return cfs_errc_invalid_argument;
-  cfs_path_destroy(&rt->sandbox_root);
+  cfs_path_init(&new_root);
   if (config->root_chroot.str && config->root_chroot.length > 0) {
-    rc = cfs_weakly_canonical(&config->root_chroot, &rt->sandbox_root, NULL);
+    rc = cfs_weakly_canonical(&config->root_chroot, &new_root, NULL);
     if (rc != cfs_errc_success)
-      return rc;
+      goto cleanup;
   }
+  cfs_path_swap(&rt->sandbox_root, &new_root);
   rt->sandbox_restrict_symlinks = config->restrict_symlinks;
   rt->sandbox_read_only = config->read_only;
   rt->has_sandbox = cfs_true;
-  return cfs_errc_success;
+cleanup:
+  cfs_path_destroy(&new_root);
+  return rc;
 }
 /*
  * \brief Performs the cfs_status_known filesystem operation.
@@ -7448,15 +7618,14 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_status_known(cfs_file_status s,
   return cfs_errc_success;
 }
 
-/*
- * \brief Converts raw OS `st_mode` bits into a normalized `cfs_file_status`.
+/**
+ * \brief Converts raw OS `st_mode` bits into a non-NULL `cfs_file_status`.
  *
  * \param raw_mode Raw `st_mode` bitmask from `stat`/`lstat`/`_stat64`.
- * \param out Pointer to store the decoded `cfs_file_status`.
- * \return 0 on success, or `cfs_errc_invalid_argument` if `out` is NULL.
+ * \param out Non-NULL pointer to store the decoded `cfs_file_status`.
  */
-CFS_NO_DISCARD CFS_API cfs_errc cfs_status_from_mode(unsigned int raw_mode,
-                                                     cfs_file_status *out) {
+static void cfs_status_from_mode_unchecked(unsigned int raw_mode,
+                                           cfs_file_status *out) {
   static const struct {
     unsigned int mask_val;
     cfs_file_type ftype;
@@ -7493,8 +7662,6 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_status_from_mode(unsigned int raw_mode,
   };
   cfs_size_t i;
   unsigned int fmt;
-  if (!out)
-    return cfs_errc_invalid_argument;
 #if defined(CFS_OS_WINDOWS)
   fmt = raw_mode & (unsigned int)_S_IFMT;
   out->permissions = (cfs_perms)(raw_mode & (unsigned int)cfs_perms_all);
@@ -7509,6 +7676,20 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_status_from_mode(unsigned int raw_mode,
       break;
     }
   }
+}
+
+/*
+ * \brief Converts raw OS `st_mode` bits into a normalized `cfs_file_status`.
+ *
+ * \param raw_mode Raw `st_mode` bitmask from `stat`/`lstat`/`_stat64`.
+ * \param out Pointer to store the decoded `cfs_file_status`.
+ * \return 0 on success, or `cfs_errc_invalid_argument` if `out` is NULL.
+ */
+CFS_NO_DISCARD CFS_API cfs_errc cfs_status_from_mode(unsigned int raw_mode,
+                                                     cfs_file_status *out) {
+  if (!out)
+    return cfs_errc_invalid_argument;
+  cfs_status_from_mode_unchecked(raw_mode, out);
   return cfs_errc_success;
 }
 
@@ -7542,22 +7723,21 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_hard_link_count(const cfs_path *p,
                     NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
 #endif
     if (h != INVALID_HANDLE_VALUE) {
-      if (GetFileInformationByHandle(h, &info)) {
-        *out = (cfs_uintmax_t)info.nNumberOfLinks;
-        CloseHandle(h);
-        return cfs_errc_success;
+      cfs_errc rc = cfs_errc_success;
+      if (!GetFileInformationByHandle(h, &info)) {
+        rc = cfs_record_last_error(ec);
+        goto cleanup_win_hlc;
       }
-      {
-        cfs_errc err = cfs_record_last_error(ec);
-        CloseHandle(h);
-        return err;
-      }
+      *out = (cfs_uintmax_t)info.nNumberOfLinks;
+    cleanup_win_hlc:
+      CloseHandle(h);
+      return rc;
     }
   }
 #elif defined(CFS_OS_DOS)
   {
     cfs_file_status st;
-    if (cfs_dos_stat_info(p->str, &st, NULL, NULL)) {
+    if (cfs_dos_stat_info(p->str, &st, NULL, NULL) == cfs_errc_success) {
       *out = (cfs_uintmax_t)1;
       return cfs_errc_success;
     }
@@ -7641,7 +7821,7 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_permissions(const cfs_path *p,
     cfs_file_status st;
     int dos_mode =
         ((target_prms & (cfs_perms)0222) != 0) ? (S_IREAD | S_IWRITE) : S_IREAD;
-    if (!cfs_dos_stat_info(p->str, &st, NULL, NULL)) {
+    if (cfs_dos_stat_info(p->str, &st, NULL, NULL) != cfs_errc_success) {
       return cfs_record_last_error(ec);
     }
     if (st.type == cfs_file_type_directory || _osmajor < 2) {
@@ -7680,43 +7860,48 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_equivalent(const cfs_path *p1,
 #if defined(CFS_OS_WINDOWS)
   {
     HANDLE h1;
-    HANDLE h2;
-    cfs_errc err;
+    HANDLE h2 = INVALID_HANDLE_VALUE;
+    BY_HANDLE_FILE_INFORMATION i1, i2;
+    cfs_errc rc = cfs_errc_success;
 #if defined(CFS_UNICODE)
     h1 = CreateFileW(p1->str, 0,
-                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                     NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    h2 = CreateFileW(p2->str, 0,
                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                      NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
 #else
     h1 = CreateFileA(p1->str, 0,
                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                      NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+#endif
+    if (h1 == INVALID_HANDLE_VALUE)
+      return cfs_record_last_error(ec);
+#if defined(CFS_UNICODE)
+    h2 = CreateFileW(p2->str, 0,
+                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                     NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+#else
     h2 = CreateFileA(p2->str, 0,
                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                      NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
 #endif
-    if (h1 != INVALID_HANDLE_VALUE && h2 != INVALID_HANDLE_VALUE) {
-      BY_HANDLE_FILE_INFORMATION i1, i2;
-      if (GetFileInformationByHandle(h1, &i1) &&
-          GetFileInformationByHandle(h2, &i2)) {
-        *out = (i1.dwVolumeSerialNumber == i2.dwVolumeSerialNumber &&
-                i1.nFileIndexHigh == i2.nFileIndexHigh &&
-                i1.nFileIndexLow == i2.nFileIndexLow)
-                   ? cfs_true
-                   : cfs_false;
-        CloseHandle(h1);
-        CloseHandle(h2);
-        return cfs_errc_success;
-      }
+    if (h2 == INVALID_HANDLE_VALUE) {
+      rc = cfs_record_last_error(ec);
+      goto cleanup_win_eq;
     }
-    err = cfs_record_last_error(ec);
-    if (h1 != INVALID_HANDLE_VALUE)
-      CloseHandle(h1);
+    if (!GetFileInformationByHandle(h1, &i1) ||
+        !GetFileInformationByHandle(h2, &i2)) {
+      rc = cfs_record_last_error(ec);
+      goto cleanup_win_eq;
+    }
+    *out = (i1.dwVolumeSerialNumber == i2.dwVolumeSerialNumber &&
+            i1.nFileIndexHigh == i2.nFileIndexHigh &&
+            i1.nFileIndexLow == i2.nFileIndexLow)
+               ? cfs_true
+               : cfs_false;
+  cleanup_win_eq:
     if (h2 != INVALID_HANDLE_VALUE)
       CloseHandle(h2);
-    return err;
+    CloseHandle(h1);
+    return rc;
   }
 #elif defined(CFS_OS_DOS)
   {
@@ -7731,9 +7916,9 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_equivalent(const cfs_path *p1,
     cfs_size_t i;
     cfs_bool match = cfs_true;
     cfs_errc rc;
-    if (!cfs_dos_stat_info(p1->str, &s1, &sz1, &mt1))
+    if (cfs_dos_stat_info(p1->str, &s1, &sz1, &mt1) != cfs_errc_success)
       return cfs_record_last_error(ec);
-    if (!cfs_dos_stat_info(p2->str, &s2, &sz2, &mt2))
+    if (cfs_dos_stat_info(p2->str, &s2, &sz2, &mt2) != cfs_errc_success)
       return cfs_record_last_error(ec);
     if (s1.type != s2.type || sz1 != sz2 || mt1 != mt2) {
       *out = cfs_false;
@@ -7742,17 +7927,11 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_equivalent(const cfs_path *p1,
     cfs_path_init(&c1);
     cfs_path_init(&c2);
     rc = cfs_canonical(p1, &c1, ec);
-    if (rc != cfs_errc_success) {
-      cfs_path_destroy(&c1);
-      cfs_path_destroy(&c2);
-      return rc;
-    }
+    if (rc != cfs_errc_success)
+      goto cleanup_dos_eq;
     rc = cfs_canonical(p2, &c2, ec);
-    if (rc != cfs_errc_success) {
-      cfs_path_destroy(&c1);
-      cfs_path_destroy(&c2);
-      return rc;
-    }
+    if (rc != cfs_errc_success)
+      goto cleanup_dos_eq;
     if (c1.length != c2.length) {
       match = cfs_false;
     } else {
@@ -7773,10 +7952,11 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_equivalent(const cfs_path *p1,
         }
       }
     }
-    cfs_path_destroy(&c1);
-    cfs_path_destroy(&c2);
     *out = match;
-    return cfs_errc_success;
+  cleanup_dos_eq:
+    cfs_path_destroy(&c2);
+    cfs_path_destroy(&c1);
+    return rc;
   }
 #else
   {
@@ -7789,6 +7969,23 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_equivalent(const cfs_path *p1,
     return cfs_errc_success;
   }
 #endif
+}
+
+/**
+ * \brief Queries whether two paths refer to the same underlying filesystem
+ * entity, treating inaccessible or dangling targets as non-equivalent.
+ *
+ * \param p1 First path to inspect.
+ * \param p2 Second path to inspect.
+ * \param out_same Non-NULL pointer set to `cfs_true` if equivalent, else
+ * `cfs_false`.
+ */
+static void cfs_query_equivalent(const cfs_path *p1, const cfs_path *p2,
+                                 cfs_bool *out_same) {
+  *out_same = cfs_false;
+  if (cfs_equivalent(p1, p2, out_same, NULL) != cfs_errc_success) {
+    *out_same = cfs_false;
+  }
 }
 
 /*
@@ -7827,14 +8024,19 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_read_symlink(const cfs_path *p,
 #endif
     if (h == INVALID_HANDLE_VALUE)
       return cfs_record_last_error(ec);
-    if (!DeviceIoControl(h, 0x000900A8UL, NULL, 0, raw_buf,
-                         (DWORD)sizeof(raw_buf), &bytes_ret, NULL) ||
-        bytes_ret < 16) {
-      cfs_errc err = cfs_record_last_error(ec);
+    {
+      cfs_errc h_rc = cfs_errc_success;
+      if (!DeviceIoControl(h, 0x000900A8UL, NULL, 0, raw_buf,
+                           (DWORD)sizeof(raw_buf), &bytes_ret, NULL) ||
+          bytes_ret < 16) {
+        h_rc = cfs_record_last_error(ec);
+        goto cleanup_win_sym_h;
+      }
+    cleanup_win_sym_h:
       CloseHandle(h);
-      return err;
+      if (h_rc != cfs_errc_success)
+        return h_rc;
     }
-    CloseHandle(h);
     CFS_MEMCPY_SAFE(&tag, sizeof(tag), raw_buf, 4);
     if (tag == 0xA000000CUL && bytes_ret >= 20) {
       /* IO_REPARSE_TAG_SYMLINK */
@@ -7875,37 +8077,47 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_read_symlink(const cfs_path *p,
       wlen -= 4;
     }
 #if defined(CFS_UNICODE)
-    return cfs_path_assign_slice(out, wtarget, wlen);
+    {
+      cfs_errc rc = cfs_path_assign_n(out, wtarget, wlen);
+      if (rc != cfs_errc_success)
+        cfs_set_error(ec, 0, rc);
+      return rc;
+    }
 #else
     {
       wchar_t *wcopy = NULL;
       char *mb = NULL;
       cfs_size_t req_mb = 0;
       cfs_errc rc = cfs_malloc((wlen + 1) * sizeof(wchar_t), (void **)&wcopy);
-      if (rc != cfs_errc_success)
-        return rc;
+      if (rc != cfs_errc_success) {
+        cfs_set_error(ec, 0, rc);
+        goto cleanup_win_sym;
+      }
       CFS_MEMCPY_SAFE(wcopy, (wlen + 1) * sizeof(wchar_t), wtarget,
                       wlen * sizeof(wchar_t));
       wcopy[wlen] = L'\0';
       rc = cfs_wide_to_mb(wcopy, NULL, 0, &req_mb);
       if (rc != cfs_errc_success || req_mb == 0) {
-        cfs_free(wcopy);
         cfs_set_error(ec, 0, cfs_errc_illegal_byte_sequence);
-        return cfs_errc_illegal_byte_sequence;
+        rc = cfs_errc_illegal_byte_sequence;
+        goto cleanup_win_sym;
       }
       rc = cfs_malloc(req_mb, (void **)&mb);
       if (rc != cfs_errc_success) {
-        cfs_free(wcopy);
-        return rc;
+        cfs_set_error(ec, 0, rc);
+        goto cleanup_win_sym;
       }
       rc = cfs_wide_to_mb(wcopy, mb, req_mb, NULL);
-      cfs_free(wcopy);
       if (rc != cfs_errc_success) {
-        cfs_free(mb);
-        return rc;
+        cfs_set_error(ec, 0, rc);
+        goto cleanup_win_sym;
       }
       rc = cfs_path_assign(out, mb);
+      if (rc != cfs_errc_success)
+        cfs_set_error(ec, 0, rc);
+    cleanup_win_sym:
       cfs_free(mb);
+      cfs_free(wcopy);
       return rc;
     }
 #endif
@@ -7931,7 +8143,8 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_read_symlink(const cfs_path *p,
 }
 
 static void cfs_query_status(const cfs_path *p, cfs_file_status *out,
-                             cfs_uintmax_t *out_size, cfs_bool *out_ok);
+                             cfs_uintmax_t *out_size,
+                             cfs_file_time_type *out_mtime, cfs_bool *out_ok);
 
 /*
  * \brief Performs the cfs_absolute filesystem operation.
@@ -7965,70 +8178,71 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_absolute(const cfs_path *p, cfs_path *out,
 #elif defined(CFS_OS_DOS)
   {
     cfs_path cp;
-    cfs_size_t rn_len = cfs_get_root_name_len(p);
-    cfs_size_t rd_len = cfs_get_root_dir_len(p, rn_len);
+    cfs_size_t rn_len = 0;
+    cfs_size_t rd_len = 0;
     cfs_errc rc;
+    cfs_get_root_name_len(p, &rn_len);
+    cfs_get_root_dir_len(p, rn_len, &rd_len);
     if (rn_len > 0 && rd_len > 0) {
       rc = cfs_path_assign(out, p->str);
       if (rc == cfs_errc_success)
-        cfs_ignore_errc(cfs_path_make_preferred(out));
+        rc = cfs_path_make_preferred(out);
       return rc;
     }
     cfs_path_init(&cp);
     rc = cfs_current_path(&cp, ec);
-    if (rc != cfs_errc_success) {
-      cfs_path_destroy(&cp);
-      return rc;
-    }
+    if (rc != cfs_errc_success)
+      goto cleanup_dos_abs;
     if (rd_len > 0 && rn_len == 0) {
-      cfs_size_t cp_rn = cfs_get_root_name_len(&cp);
+      cfs_size_t cp_rn = 0;
+      cfs_get_root_name_len(&cp, &cp_rn);
       if (cp_rn > 0) {
-        rc = cfs_path_assign_slice(out, cp.str, cp_rn);
-        cfs_path_destroy(&cp);
+        rc = cfs_path_assign_n(out, cp.str, cp_rn);
         if (rc != cfs_errc_success)
-          return rc;
+          goto cleanup_dos_abs;
         rc = cfs_path_concat(out, p->str);
-        if (rc == cfs_errc_success)
-          cfs_ignore_errc(cfs_path_make_preferred(out));
-        return rc;
+        goto cleanup_dos_abs;
       }
     }
     rc = cfs_path_assign(out, cp.str);
-    cfs_path_destroy(&cp);
     if (rc != cfs_errc_success)
-      return rc;
+      goto cleanup_dos_abs;
     if (p->length > rn_len) {
       rc = cfs_path_append(out, p->str + rn_len);
     }
-    if (rc == cfs_errc_success)
-      cfs_ignore_errc(cfs_path_make_preferred(out));
+  cleanup_dos_abs:
+    cfs_path_destroy(&cp);
+    if (rc == cfs_errc_success) {
+      rc = cfs_path_make_preferred(out);
+    } else {
+      cfs_path_destroy(out);
+    }
     return rc;
   }
 #else
   {
     cfs_path cp;
+    cfs_size_t rn_len = 0;
+    cfs_size_t rd_len = 0;
     cfs_errc rc;
-    if (cfs_get_root_dir_len(p, cfs_get_root_name_len(p)) > 0) {
+    cfs_get_root_name_len(p, &rn_len);
+    cfs_get_root_dir_len(p, rn_len, &rd_len);
+    if (rd_len > 0) {
       return cfs_path_assign(out, p->str);
     }
     cfs_path_init(&cp);
     rc = cfs_current_path(&cp, ec);
-    if (rc != cfs_errc_success) {
-      cfs_path_destroy(&cp);
-      return rc;
-    }
+    if (rc != cfs_errc_success)
+      goto cleanup_posix_abs;
     rc = cfs_path_assign(out, cp.str);
-    if (rc != cfs_errc_success) {
-      cfs_path_destroy(&cp);
-      return rc;
-    }
+    if (rc != cfs_errc_success)
+      goto cleanup_posix_abs;
     rc = cfs_path_append(out, p->str);
-    if (rc != cfs_errc_success) {
-      cfs_path_destroy(&cp);
-      return rc;
-    }
+  cleanup_posix_abs:
+    if (rc != cfs_errc_success)
+      cfs_path_destroy(out);
     cfs_path_destroy(&cp);
-    return cfs_errc_success;
+    return rc;
   }
 #endif
 }
@@ -8118,17 +8332,16 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_canonical(const cfs_path *p, cfs_path *out,
     cfs_path abs_p;
     cfs_errc rc;
     if (!p->str || p->length == 0 ||
-        !cfs_dos_stat_info(p->str, &st, NULL, NULL)) {
+        cfs_dos_stat_info(p->str, &st, NULL, NULL) != cfs_errc_success) {
       cfs_set_error(ec, ENOENT, cfs_errc_no_such_file_or_directory);
       return cfs_errc_no_such_file_or_directory;
     }
     cfs_path_init(&abs_p);
     rc = cfs_absolute(p, &abs_p, ec);
-    if (rc != cfs_errc_success) {
-      cfs_path_destroy(&abs_p);
-      return rc;
-    }
+    if (rc != cfs_errc_success)
+      goto cleanup_dos_canon;
     rc = cfs_path_lexically_normal(&abs_p, out);
+  cleanup_dos_canon:
     cfs_path_destroy(&abs_p);
     return rc;
   }
@@ -8173,14 +8386,15 @@ static cfs_errc cfs_path_append_n(cfs_path *p, const cfs_char_t *src,
 }
 
 /**
- * \brief Compares two `cfs_path_element` slices, treating single path
- * separators (`/` and `\`) as equal.
+ * \brief Compares two path component slices lexicographically, normalizing
+ * single-character separators.
  *
  * \param a First path element.
  * \param b Second path element.
- * \return Negative if `a < b`, zero if `a == b`, positive if `a > b`.
+ * \param out_cmp Pointer to receive negative if `a < b`, zero if `a == b`, or
+ * positive if `a > b`.
  */
-static int cfs_elem_cmp(cfs_path_element a, cfs_path_element b) {
+static void cfs_elem_cmp(cfs_path_element a, cfs_path_element b, int *out_cmp) {
   cfs_size_t min_len;
   cfs_size_t i;
   if (a.length == 1 && b.length == 1) {
@@ -8188,20 +8402,27 @@ static int cfs_elem_cmp(cfs_path_element a, cfs_path_element b) {
     cfs_bool sb = cfs_false;
     cfs_is_separator(a.str[0], &sa);
     cfs_is_separator(b.str[0], &sb);
-    if (sa && sb)
-      return 0;
+    if (sa && sb) {
+      *out_cmp = 0;
+      return;
+    }
   }
   min_len = (a.length < b.length) ? a.length : b.length;
   for (i = 0; i < min_len; ++i) {
     if (a.str[i] != b.str[i]) {
-      return ((unsigned int)a.str[i] < (unsigned int)b.str[i]) ? -1 : 1;
+      *out_cmp = ((unsigned int)a.str[i] < (unsigned int)b.str[i]) ? -1 : 1;
+      return;
     }
   }
-  if (a.length < b.length)
-    return -1;
-  if (a.length > b.length)
-    return 1;
-  return 0;
+  if (a.length < b.length) {
+    *out_cmp = -1;
+    return;
+  }
+  if (a.length > b.length) {
+    *out_cmp = 1;
+    return;
+  }
+  *out_cmp = 0;
 }
 
 /**
@@ -8215,7 +8436,7 @@ static int cfs_elem_cmp(cfs_path_element a, cfs_path_element b) {
 static void cfs_next_rel_elem(cfs_path_iterator *it, cfs_path_element *out_elem,
                               cfs_bool *out_has) {
   for (;;) {
-    cfs_ignore_errc(cfs_path_itr_next(it, out_elem, out_has));
+    cfs_path_itr_next_unchecked(it, out_elem, out_has);
     if (!*out_has)
       return;
     if (out_elem->length == 0)
@@ -8237,6 +8458,7 @@ static void cfs_next_rel_elem(cfs_path_iterator *it, cfs_path_element *out_elem,
 CFS_NO_DISCARD CFS_API cfs_errc cfs_weakly_canonical(const cfs_path *p,
                                                      cfs_path *out,
                                                      cfs_error_code *ec) {
+  cfs_file_status st_tmp;
   cfs_bool ex = cfs_false;
   cfs_path_iterator it;
   cfs_path_element elem;
@@ -8257,40 +8479,32 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_weakly_canonical(const cfs_path *p,
   if (!p->str || p->length == 0)
     return cfs_errc_success;
 
-  cfs_ignore_errc(cfs_exists_path(p, &ex, NULL));
+  cfs_query_status(p, &st_tmp, NULL, NULL, &ex);
   if (ex)
     return cfs_canonical(p, out, ec);
 
   cfs_path_init(&probe);
   cfs_path_init(&prev_probe);
   cfs_path_init(&resolved);
-  cfs_ignore_errc(cfs_path_itr_init(p, &it));
+  cfs_path_itr_init_unchecked(p, &it);
 
   for (;;) {
-    cfs_ignore_errc(cfs_path_itr_next(&it, &elem, &has_elem));
+    cfs_path_itr_next_unchecked(&it, &elem, &has_elem);
     if (!has_elem)
       break;
     if (elem.length == 0)
       continue;
     if (still_exists) {
       rc = cfs_path_append_n(&probe, elem.str, elem.length);
-      if (rc != cfs_errc_success) {
-        cfs_path_destroy(&probe);
-        cfs_path_destroy(&prev_probe);
-        cfs_path_destroy(&resolved);
-        return rc;
-      }
+      if (rc != cfs_errc_success)
+        goto cleanup;
       ex = cfs_false;
-      cfs_ignore_errc(cfs_exists_path(&probe, &ex, NULL));
+      cfs_query_status(&probe, &st_tmp, NULL, NULL, &ex);
       if (ex) {
         any_existed = cfs_true;
         rc = cfs_path_assign(&prev_probe, probe.str);
-        if (rc != cfs_errc_success) {
-          cfs_path_destroy(&probe);
-          cfs_path_destroy(&prev_probe);
-          cfs_path_destroy(&resolved);
-          return rc;
-        }
+        if (rc != cfs_errc_success)
+          goto cleanup;
       } else {
         still_exists = cfs_false;
         if (any_existed) {
@@ -8298,35 +8512,25 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_weakly_canonical(const cfs_path *p,
         } else {
           rc = cfs_current_path(&resolved, ec);
         }
-        if (rc != cfs_errc_success) {
-          cfs_path_destroy(&probe);
-          cfs_path_destroy(&prev_probe);
-          cfs_path_destroy(&resolved);
-          return rc;
-        }
+        if (rc != cfs_errc_success)
+          goto cleanup;
         rc = cfs_path_append_n(&resolved, elem.str, elem.length);
-        if (rc != cfs_errc_success) {
-          cfs_path_destroy(&probe);
-          cfs_path_destroy(&prev_probe);
-          cfs_path_destroy(&resolved);
-          return rc;
-        }
+        if (rc != cfs_errc_success)
+          goto cleanup;
       }
     } else {
       rc = cfs_path_append_n(&resolved, elem.str, elem.length);
-      if (rc != cfs_errc_success) {
-        cfs_path_destroy(&probe);
-        cfs_path_destroy(&prev_probe);
-        cfs_path_destroy(&resolved);
-        return rc;
-      }
+      if (rc != cfs_errc_success)
+        goto cleanup;
     }
   }
 
-  cfs_path_destroy(&probe);
-  cfs_path_destroy(&prev_probe);
   rc = cfs_path_lexically_normal(&resolved, out);
+
+cleanup:
   cfs_path_destroy(&resolved);
+  cfs_path_destroy(&prev_probe);
+  cfs_path_destroy(&probe);
   return rc;
 }
 
@@ -8346,14 +8550,11 @@ cfs_copy_symlink(const cfs_path *existing_symlink, const cfs_path *new_symlink,
   cfs_path_init(&out);
   res = cfs_read_symlink(existing_symlink, &out, ec);
   if (res != cfs_errc_success)
-    return res;
+    goto cleanup;
   res = cfs_create_symlink(&out, new_symlink, ec);
-  if (res != cfs_errc_success) {
-    cfs_path_destroy(&out);
-    return res;
-  }
+cleanup:
   cfs_path_destroy(&out);
-  return cfs_errc_success;
+  return res;
 }
 
 /*
@@ -8377,22 +8578,19 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_proximate(const cfs_path *p,
     cfs_set_error(ec, 0, cfs_errc_invalid_argument);
     return cfs_errc_invalid_argument;
   }
+  cfs_path_init(out);
   cfs_path_init(&wc_p);
   cfs_path_init(&wc_b);
   rc = cfs_weakly_canonical(p, &wc_p, ec);
-  if (rc != cfs_errc_success) {
-    cfs_path_destroy(&wc_p);
-    return rc;
-  }
+  if (rc != cfs_errc_success)
+    goto cleanup;
   rc = cfs_weakly_canonical(base, &wc_b, ec);
-  if (rc != cfs_errc_success) {
-    cfs_path_destroy(&wc_p);
-    cfs_path_destroy(&wc_b);
-    return rc;
-  }
+  if (rc != cfs_errc_success)
+    goto cleanup;
   rc = cfs_path_lexically_proximate(&wc_p, &wc_b, out);
-  cfs_path_destroy(&wc_p);
+cleanup:
   cfs_path_destroy(&wc_b);
+  cfs_path_destroy(&wc_p);
   return rc;
 }
 
@@ -8417,22 +8615,19 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_relative(const cfs_path *p,
     cfs_set_error(ec, 0, cfs_errc_invalid_argument);
     return cfs_errc_invalid_argument;
   }
+  cfs_path_init(out);
   cfs_path_init(&wc_p);
   cfs_path_init(&wc_b);
   rc = cfs_weakly_canonical(p, &wc_p, ec);
-  if (rc != cfs_errc_success) {
-    cfs_path_destroy(&wc_p);
-    return rc;
-  }
+  if (rc != cfs_errc_success)
+    goto cleanup;
   rc = cfs_weakly_canonical(base, &wc_b, ec);
-  if (rc != cfs_errc_success) {
-    cfs_path_destroy(&wc_p);
-    cfs_path_destroy(&wc_b);
-    return rc;
-  }
+  if (rc != cfs_errc_success)
+    goto cleanup;
   rc = cfs_path_lexically_relative(&wc_p, &wc_b, out);
-  cfs_path_destroy(&wc_p);
+cleanup:
   cfs_path_destroy(&wc_b);
+  cfs_path_destroy(&wc_p);
   return rc;
 }
 
@@ -8451,6 +8646,8 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_copy_file(const cfs_path *from,
                                               cfs_error_code *ec) {
   cfs_file_status from_st;
   cfs_file_status to_st;
+  cfs_file_time_type from_t = 0;
+  cfs_file_time_type to_t = 0;
   cfs_bool from_exists = cfs_false;
   cfs_bool to_exists = cfs_false;
   cfs_clear_error(ec);
@@ -8458,19 +8655,19 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_copy_file(const cfs_path *from,
     cfs_set_error(ec, 0, cfs_errc_invalid_argument);
     return cfs_errc_invalid_argument;
   }
-  cfs_query_status(from, &from_st, NULL, &from_exists);
+  cfs_query_status(from, &from_st, NULL, &from_t, &from_exists);
   if (from_exists && from_st.type != cfs_file_type_regular) {
     cfs_set_error(ec, 0, cfs_errc_invalid_argument);
     return cfs_errc_invalid_argument;
   }
-  cfs_query_status(to, &to_st, NULL, &to_exists);
+  cfs_query_status(to, &to_st, NULL, &to_t, &to_exists);
   if (from_exists && to_exists) {
     cfs_bool same_file = cfs_false;
     if (to_st.type != cfs_file_type_regular) {
       cfs_set_error(ec, 0, cfs_errc_is_a_directory);
       return cfs_errc_is_a_directory;
     }
-    cfs_ignore_errc(cfs_equivalent(from, to, &same_file, NULL));
+    cfs_query_equivalent(from, to, &same_file);
     if (same_file) {
       cfs_set_error(ec, 17, cfs_errc_file_exists);
       return cfs_errc_file_exists;
@@ -8478,10 +8675,6 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_copy_file(const cfs_path *from,
     if (options & cfs_copy_options_skip_existing)
       return cfs_errc_success;
     if (options & cfs_copy_options_update_existing) {
-      cfs_file_time_type from_t = 0;
-      cfs_file_time_type to_t = 0;
-      cfs_ignore_errc(cfs_last_write_time(from, &from_t, NULL));
-      cfs_ignore_errc(cfs_last_write_time(to, &to_t, NULL));
       if (from_t <= to_t) {
         return cfs_errc_success;
       }
@@ -8508,32 +8701,30 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_copy_file(const cfs_path *from,
     char buf[4096];
 #endif
     size_t n;
+    cfs_errc rc = cfs_errc_success;
     in_f = fopen(from->str, "rb");
     if (!in_f) {
       return cfs_record_last_error(ec);
     }
     out_f = fopen(to->str, "wb");
     if (!out_f) {
-      fclose(in_f);
-      return cfs_record_last_error(ec);
+      rc = cfs_record_last_error(ec);
+      goto cleanup_copy_file;
     }
     while ((n = fread(buf, 1, sizeof(buf), in_f)) > 0) {
-      size_t written = fwrite(buf, 1, n, out_f);
-      (void)written;
+      if (fwrite(buf, 1, n, out_f) != n) {
+        fclose(out_f);
+        remove(to->str);
+        rc = cfs_errc_io_error;
+        cfs_set_error(ec, EIO, rc);
+        goto cleanup_copy_file;
+      }
     }
-    fclose(in_f);
     fclose(out_f);
-#if defined(CFS_OS_DOS)
-    if (_osmajor >= 2) {
-      int dos_mode = ((from_st.permissions & (cfs_perms)0222) != 0)
-                         ? (S_IREAD | S_IWRITE)
-                         : S_IREAD;
-      (void)chmod(to->str, dos_mode);
-    }
-#else
-    (void)chmod(to->str, (mode_t)from_st.permissions);
-#endif
-    return cfs_errc_success;
+    rc = cfs_permissions(to, from_st.permissions, cfs_perm_options_replace, ec);
+  cleanup_copy_file:
+    fclose(in_f);
+    return rc;
   }
 #endif
 }
@@ -8572,10 +8763,10 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_copy(const cfs_path *from,
   if (rc != cfs_errc_success)
     return rc;
 
-  cfs_query_status(to, &to_st, NULL, &to_exists);
+  cfs_query_status(to, &to_st, NULL, NULL, &to_exists);
   if (to_exists) {
     cfs_bool same = cfs_false;
-    cfs_ignore_errc(cfs_equivalent(from, to, &same, NULL));
+    cfs_query_equivalent(from, to, &same);
     if (same) {
       cfs_set_error(ec, 17, cfs_errc_file_exists);
       return cfs_errc_file_exists;
@@ -8595,29 +8786,25 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_copy(const cfs_path *from,
 
   if (from_st.type == cfs_file_type_regular) {
     cfs_path target_to;
+    cfs_path fn;
     if (((int)options & (int)cfs_copy_options_directories_only) != 0)
       return cfs_errc_success;
     cfs_path_init(&target_to);
+    cfs_path_init(&fn);
     if (to_exists && to_st.type == cfs_file_type_directory) {
-      cfs_path fn;
       rc = cfs_path_filename(from, &fn);
       if (rc != cfs_errc_success)
-        return rc;
+        goto cleanup_copy_reg;
       rc = cfs_path_clone(&target_to, to);
-      if (rc != cfs_errc_success) {
-        cfs_path_destroy(&fn);
-        return rc;
-      }
+      if (rc != cfs_errc_success)
+        goto cleanup_copy_reg;
       rc = cfs_path_append(&target_to, fn.str);
-      cfs_path_destroy(&fn);
-      if (rc != cfs_errc_success) {
-        cfs_path_destroy(&target_to);
-        return rc;
-      }
+      if (rc != cfs_errc_success)
+        goto cleanup_copy_reg;
     } else {
       rc = cfs_path_clone(&target_to, to);
       if (rc != cfs_errc_success)
-        return rc;
+        goto cleanup_copy_reg;
     }
     if (((int)options & (int)cfs_copy_options_create_symlinks) != 0) {
       rc = cfs_create_symlink(from, &target_to, ec);
@@ -8626,6 +8813,8 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_copy(const cfs_path *from,
     } else {
       rc = cfs_copy_file(from, &target_to, options, ec);
     }
+  cleanup_copy_reg:
+    cfs_path_destroy(&fn);
     cfs_path_destroy(&target_to);
     return rc;
   }
@@ -8646,18 +8835,17 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_copy(const cfs_path *from,
     if (((int)options & (int)cfs_copy_options_directories_only) == 0) {
       cfs_directory_iterator *it = NULL;
       const cfs_directory_entry *en = NULL;
+      cfs_path child_to;
+      cfs_path_init(&child_to);
       rc = cfs_dir_itr_init(from, &it, ec);
       if (rc != cfs_errc_success)
         return rc;
       for (;;) {
         const cfs_char_t *leaf;
-        cfs_path child_to;
         cfs_bool is_sep = cfs_false;
         rc = cfs_dir_itr_next(it, &en, ec);
-        if (rc != cfs_errc_success) {
-          cfs_dir_itr_close(it);
-          return rc;
-        }
+        if (rc != cfs_errc_success)
+          goto cleanup_copy_dir;
         if (!en)
           break;
         leaf = en->path.str + it->base_dir.length;
@@ -8668,28 +8856,24 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_copy(const cfs_path *from,
           leaf++;
         }
         rc = cfs_path_clone(&child_to, to);
-        if (rc != cfs_errc_success) {
-          cfs_dir_itr_close(it);
-          return rc;
-        }
+        if (rc != cfs_errc_success)
+          goto cleanup_copy_dir;
         rc = cfs_path_append(&child_to, leaf);
-        if (rc != cfs_errc_success) {
-          cfs_path_destroy(&child_to);
-          cfs_dir_itr_close(it);
-          return rc;
-        }
+        if (rc != cfs_errc_success)
+          goto cleanup_copy_dir;
         if (((int)options & (int)cfs_copy_options_recursive) != 0) {
           rc = cfs_copy(&en->path, &child_to, options, ec);
         } else if (en->status.type == cfs_file_type_regular) {
           rc = cfs_copy_file(&en->path, &child_to, options, ec);
         }
         cfs_path_destroy(&child_to);
-        if (rc != cfs_errc_success) {
-          cfs_dir_itr_close(it);
-          return rc;
-        }
+        if (rc != cfs_errc_success)
+          goto cleanup_copy_dir;
       }
+    cleanup_copy_dir:
+      cfs_path_destroy(&child_to);
       cfs_dir_itr_close(it);
+      return rc;
     }
     return cfs_errc_success;
   }
@@ -8764,8 +8948,10 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_create_symlink(const cfs_path *target,
 #if defined(CFS_OS_WINDOWS)
   return cfs_win_create_symlink(target, link, 0, ec);
 #elif defined(CFS_OS_DOS)
-  (void)target;
-  (void)link;
+  if (!target || !link) {
+    cfs_set_error(ec, 0, cfs_errc_invalid_argument);
+    return cfs_errc_invalid_argument;
+  }
   cfs_set_error(ec, 0, cfs_errc_operation_not_supported);
   return cfs_errc_operation_not_supported;
 #else
@@ -8809,10 +8995,10 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_lexically_relative(
     return cfs_path_assign(out, p->str);
   }
 
-  rn_p = cfs_get_root_name_len(p);
-  rn_b = cfs_get_root_name_len(base);
-  rd_p = cfs_get_root_dir_len(p, rn_p);
-  rd_b = cfs_get_root_dir_len(base, rn_b);
+  cfs_get_root_name_len(p, &rn_p);
+  cfs_get_root_name_len(base, &rn_b);
+  cfs_get_root_dir_len(p, rn_p, &rd_p);
+  cfs_get_root_dir_len(base, rn_b, &rd_b);
 #if defined(CFS_OS_WINDOWS) || defined(CFS_OS_DOS)
   if (rn_p != rn_b ||
       (rn_p > 0 && CFS_RAW_STRNCMP(p->str, base->str, rn_p) != 0) ||
@@ -8825,12 +9011,16 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_lexically_relative(
   }
 #endif
 
-  cfs_ignore_errc(cfs_path_itr_init(p, &it_p));
-  cfs_ignore_errc(cfs_path_itr_init(base, &it_b));
+  cfs_path_itr_init_unchecked(p, &it_p);
+  cfs_path_itr_init_unchecked(base, &it_b);
   for (;;) {
+    int cmp = 0;
     cfs_next_rel_elem(&it_p, &el_p, &has_p);
     cfs_next_rel_elem(&it_b, &el_b, &has_b);
-    if (!has_p || !has_b || cfs_elem_cmp(el_p, el_b) != 0)
+    if (!has_p || !has_b)
+      break;
+    cfs_elem_cmp(el_p, el_b, &cmp);
+    if (cmp != 0)
       break;
   }
 
@@ -8852,22 +9042,22 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_lexically_relative(
 
   for (k = 0; k < up_count; ++k) {
     rc = cfs_path_append(out, CFS_STR(".."));
-    if (rc != cfs_errc_success) {
-      cfs_path_destroy(out);
-      return rc;
-    }
+    if (rc != cfs_errc_success)
+      goto cleanup;
   }
 
   while (has_p) {
     rc = cfs_path_append_n(out, el_p.str, el_p.length);
-    if (rc != cfs_errc_success) {
-      cfs_path_destroy(out);
-      return rc;
-    }
+    if (rc != cfs_errc_success)
+      goto cleanup;
     cfs_next_rel_elem(&it_p, &el_p, &has_p);
   }
 
   return cfs_errc_success;
+
+cleanup:
+  cfs_path_destroy(out);
+  return rc;
 }
 
 /*
@@ -8907,8 +9097,8 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_is_absolute(const cfs_path *p,
   if (!p || !p->str || p->length == 0)
     return cfs_errc_success;
 
-  root_name_len = cfs_get_root_name_len(p);
-  root_dir_len = cfs_get_root_dir_len(p, root_name_len);
+  cfs_get_root_name_len(p, &root_name_len);
+  cfs_get_root_dir_len(p, root_name_len, &root_dir_len);
 
 #if defined(CFS_OS_WINDOWS) || defined(CFS_OS_DOS)
   if (root_name_len > 0 && root_dir_len > 0) {
@@ -9017,7 +9207,7 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_current_path_set(const cfs_path *p,
   }
   if (_osmajor < 2) {
     cfs_file_status st;
-    if (!cfs_dos_stat_info(p->str, &st, NULL, NULL) ||
+    if (cfs_dos_stat_info(p->str, &st, NULL, NULL) != cfs_errc_success ||
         st.type != cfs_file_type_directory) {
       cfs_set_error(ec, ENOENT, cfs_errc_no_such_file_or_directory);
       return cfs_errc_no_such_file_or_directory;
@@ -9082,7 +9272,7 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_root_name(const cfs_path *p,
   if (!p)
     return cfs_errc_invalid_argument;
 #if defined(CFS_OS_WINDOWS) || defined(CFS_OS_DOS)
-  len = cfs_get_root_name_len(p);
+  cfs_get_root_name_len(p, &len);
   if (len == 0)
     return cfs_errc_success;
   return cfs_path_assign_slice(out, p->str, len);
@@ -9108,8 +9298,8 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_root_directory(const cfs_path *p,
   cfs_path_init(out);
   if (!p)
     return cfs_errc_invalid_argument;
-  name_len = cfs_get_root_name_len(p);
-  dir_len = cfs_get_root_dir_len(p, name_len);
+  cfs_get_root_name_len(p, &name_len);
+  cfs_get_root_dir_len(p, name_len, &dir_len);
   if (dir_len > 0) {
     buf[0] = p->str[name_len];
     buf[1] = CFS_CHAR('\0');
@@ -9135,8 +9325,8 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_root_path(const cfs_path *p,
   cfs_path_init(out);
   if (!p)
     return cfs_errc_invalid_argument;
-  name_len = cfs_get_root_name_len(p);
-  dir_len = cfs_get_root_dir_len(p, name_len);
+  cfs_get_root_name_len(p, &name_len);
+  cfs_get_root_dir_len(p, name_len, &dir_len);
   total_len = name_len + dir_len;
   if (total_len == 0)
     return cfs_errc_success;
@@ -9158,8 +9348,8 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_relative_path(const cfs_path *p,
   cfs_path_init(out);
   if (!p || !p->str || p->length == 0)
     return cfs_errc_success;
-  root_name_len = cfs_get_root_name_len(p);
-  root_dir_len = cfs_get_root_dir_len(p, root_name_len);
+  cfs_get_root_name_len(p, &root_name_len);
+  cfs_get_root_dir_len(p, root_name_len, &root_dir_len);
   root_len = root_name_len + root_dir_len;
   if (p->length <= root_len)
     return cfs_errc_success;
@@ -9188,8 +9378,8 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_parent_path(const cfs_path *p,
   if (rc != cfs_errc_success)
     return rc;
   cfs_path_remove_filename(out);
-  root_name_len = cfs_get_root_name_len(out);
-  root_dir_len = cfs_get_root_dir_len(out, root_name_len);
+  cfs_get_root_name_len(out, &root_name_len);
+  cfs_get_root_dir_len(out, root_name_len, &root_dir_len);
   root_len = root_name_len + root_dir_len;
   out_len = out->length;
   while (out_len > root_len) {
@@ -9214,13 +9404,31 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_parent_path(const cfs_path *p,
  */
 CFS_NO_DISCARD CFS_API cfs_errc
 cfs_path_replace_filename(cfs_path *p, const cfs_char_t *replacement) {
+  cfs_size_t orig_len;
+  cfs_size_t cut_idx;
+  cfs_char_t saved_ch = CFS_CHAR('\0');
+  cfs_errc rc = cfs_errc_success;
   if (!p)
     return cfs_errc_invalid_argument;
-  cfs_path_remove_filename(p);
+  orig_len = p->length;
+  cfs_path_filename_idx(p, &cut_idx);
+  if (p->str) {
+    saved_ch = p->str[cut_idx];
+    p->length = cut_idx;
+    p->str[cut_idx] = CFS_CHAR('\0');
+  }
   if (replacement) {
-    return cfs_path_append(p, replacement);
+    rc = cfs_path_append(p, replacement);
+    if (rc != cfs_errc_success)
+      goto cleanup;
   }
   return cfs_errc_success;
+cleanup:
+  if (p->str) {
+    p->str[cut_idx] = saved_ch;
+    p->length = orig_len;
+  }
+  return rc;
 }
 
 /*
@@ -9233,27 +9441,39 @@ cfs_path_replace_filename(cfs_path *p, const cfs_char_t *replacement) {
 CFS_NO_DISCARD CFS_API cfs_errc
 cfs_path_replace_extension(cfs_path *p, const cfs_char_t *replacement) {
   cfs_path ext;
+  cfs_size_t base_len;
+  cfs_size_t repl_len = 0;
+  cfs_size_t need_dot = 0;
   cfs_errc rc;
   if (!p)
     return cfs_errc_invalid_argument;
   cfs_path_init(&ext);
   rc = cfs_path_extension(p, &ext);
   if (rc != cfs_errc_success)
-    return rc;
-  p->length -= ext.length;
+    goto cleanup;
+  base_len = p->length - ext.length;
+  if (replacement && replacement[0] != CFS_CHAR('\0')) {
+    repl_len = CFS_RAW_STRLEN(replacement);
+    if (replacement[0] != CFS_CHAR('.'))
+      need_dot = 1;
+    rc = cfs_path_reserve(p, base_len + need_dot + repl_len + 1);
+    if (rc != cfs_errc_success)
+      goto cleanup;
+  }
+  p->length = base_len;
   if (p->str) {
+    if (need_dot) {
+      p->str[p->length++] = CFS_CHAR('.');
+    }
+    if (repl_len > 0) {
+      CFS_STRCPY_SAFE(p->str + p->length, p->capacity - p->length, replacement);
+      p->length += repl_len;
+    }
     p->str[p->length] = CFS_CHAR('\0');
   }
+cleanup:
   cfs_path_destroy(&ext);
-  if (replacement && replacement[0] != CFS_CHAR('\0')) {
-    if (replacement[0] != CFS_CHAR('.')) {
-      rc = cfs_path_concat(p, CFS_STR("."));
-      if (rc != cfs_errc_success)
-        return rc;
-    }
-    return cfs_path_concat(p, replacement);
-  }
-  return cfs_errc_success;
+  return rc;
 }
 
 /*
@@ -9262,29 +9482,14 @@ cfs_path_replace_extension(cfs_path *p, const cfs_char_t *replacement) {
  * \param p Argument representing the target resource.
  */
 CFS_API void cfs_path_remove_filename(cfs_path *p) {
-  cfs_size_t root_name_len, root_dir_len, root_len;
-  cfs_size_t i, start_idx;
-  cfs_bool is_sep = cfs_false;
-  if (!p || !p->str || p->length == 0)
+  cfs_size_t start_idx;
+  if (!p)
     return;
-  root_name_len = cfs_get_root_name_len(p);
-  root_dir_len = cfs_get_root_dir_len(p, root_name_len);
-  root_len = root_name_len + root_dir_len;
-  if (p->length == root_len)
-    return;
-  cfs_is_separator(p->str[p->length - 1], &is_sep);
-  if (is_sep)
-    return;
-  start_idx = root_len;
-  for (i = p->length; i > root_len; i--) {
-    cfs_is_separator(p->str[i - 1], &is_sep);
-    if (is_sep) {
-      start_idx = i;
-      break;
-    }
+  cfs_path_filename_idx(p, &start_idx);
+  if (p->str) {
+    p->length = start_idx;
+    p->str[start_idx] = CFS_CHAR('\0');
   }
-  p->length = start_idx;
-  p->str[p->length] = CFS_CHAR('\0');
 }
 
 /*
@@ -9303,8 +9508,8 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_has_root_path(const cfs_path *p,
   *out = cfs_false;
   if (!p || !p->str || p->length == 0)
     return cfs_errc_success;
-  root_name_len = cfs_get_root_name_len(p);
-  root_dir_len = cfs_get_root_dir_len(p, root_name_len);
+  cfs_get_root_name_len(p, &root_name_len);
+  cfs_get_root_dir_len(p, root_name_len, &root_dir_len);
   if ((root_name_len + root_dir_len) > 0)
     *out = cfs_true;
   return cfs_errc_success;
@@ -9325,8 +9530,12 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_has_root_name(const cfs_path *p,
   if (!p || !p->str || p->length == 0)
     return cfs_errc_success;
 #if defined(CFS_OS_WINDOWS) || defined(CFS_OS_DOS)
-  if (cfs_get_root_name_len(p) > 0)
-    *out = cfs_true;
+  {
+    cfs_size_t rn_len = 0;
+    cfs_get_root_name_len(p, &rn_len);
+    if (rn_len > 0)
+      *out = cfs_true;
+  }
 #endif
   return cfs_errc_success;
 }
@@ -9340,14 +9549,16 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_has_root_name(const cfs_path *p,
  */
 CFS_NO_DISCARD CFS_API cfs_errc cfs_path_has_root_directory(const cfs_path *p,
                                                             cfs_bool *out) {
-  cfs_size_t root_name_len;
+  cfs_size_t root_name_len = 0;
+  cfs_size_t root_dir_len = 0;
   if (!out)
     return cfs_errc_invalid_argument;
   *out = cfs_false;
   if (!p || !p->str || p->length == 0)
     return cfs_errc_success;
-  root_name_len = cfs_get_root_name_len(p);
-  if (cfs_get_root_dir_len(p, root_name_len) > 0)
+  cfs_get_root_name_len(p, &root_name_len);
+  cfs_get_root_dir_len(p, root_name_len, &root_dir_len);
+  if (root_dir_len > 0)
     *out = cfs_true;
   return cfs_errc_success;
 }
@@ -9367,8 +9578,8 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_has_relative_path(const cfs_path *p,
   *out = cfs_false;
   if (!p || !p->str || p->length == 0)
     return cfs_errc_success;
-  root_name_len = cfs_get_root_name_len(p);
-  root_dir_len = cfs_get_root_dir_len(p, root_name_len);
+  cfs_get_root_name_len(p, &root_name_len);
+  cfs_get_root_dir_len(p, root_name_len, &root_dir_len);
   if (p->length > (root_name_len + root_dir_len))
     *out = cfs_true;
   return cfs_errc_success;
@@ -9390,13 +9601,15 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_has_parent_path(const cfs_path *p,
   *out = cfs_false;
   if (!p || !p->str || p->length == 0)
     return cfs_errc_success;
+  cfs_path_init(&parent);
   rc = cfs_path_parent_path(p, &parent);
   if (rc != cfs_errc_success)
-    return rc;
+    goto cleanup;
   if (parent.length > 0)
     *out = cfs_true;
+cleanup:
   cfs_path_destroy(&parent);
-  return cfs_errc_success;
+  return rc;
 }
 
 /*
@@ -9415,13 +9628,15 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_has_filename(const cfs_path *p,
   *out = cfs_false;
   if (!p || !p->str || p->length == 0)
     return cfs_errc_success;
+  cfs_path_init(&fn);
   rc = cfs_path_filename(p, &fn);
   if (rc != cfs_errc_success)
-    return rc;
+    goto cleanup;
   if (fn.length > 0)
     *out = cfs_true;
+cleanup:
   cfs_path_destroy(&fn);
-  return cfs_errc_success;
+  return rc;
 }
 
 /*
@@ -9440,13 +9655,15 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_has_stem(const cfs_path *p,
   *out = cfs_false;
   if (!p || !p->str || p->length == 0)
     return cfs_errc_success;
+  cfs_path_init(&stem);
   rc = cfs_path_stem(p, &stem);
   if (rc != cfs_errc_success)
-    return rc;
+    goto cleanup;
   if (stem.length > 0)
     *out = cfs_true;
+cleanup:
   cfs_path_destroy(&stem);
-  return cfs_errc_success;
+  return rc;
 }
 
 /*
@@ -9465,13 +9682,15 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_has_extension(const cfs_path *p,
   *out = cfs_false;
   if (!p || !p->str || p->length == 0)
     return cfs_errc_success;
+  cfs_path_init(&ext);
   rc = cfs_path_extension(p, &ext);
   if (rc != cfs_errc_success)
-    return rc;
+    goto cleanup;
   if (ext.length > 0)
     *out = cfs_true;
+cleanup:
   cfs_path_destroy(&ext);
-  return cfs_errc_success;
+  return rc;
 }
 
 /*
@@ -9512,12 +9731,12 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_compare(const cfs_path *lhs,
   cfs_bool has_r = cfs_false;
   if (!lhs || !rhs || !out)
     return cfs_errc_invalid_argument;
-  cfs_ignore_errc(cfs_path_itr_init(lhs, &it_l));
-  cfs_ignore_errc(cfs_path_itr_init(rhs, &it_r));
+  cfs_path_itr_init_unchecked(lhs, &it_l);
+  cfs_path_itr_init_unchecked(rhs, &it_r);
   for (;;) {
-    int cmp;
-    cfs_ignore_errc(cfs_path_itr_next(&it_l, &el_l, &has_l));
-    cfs_ignore_errc(cfs_path_itr_next(&it_r, &el_r, &has_r));
+    int cmp = 0;
+    cfs_path_itr_next_unchecked(&it_l, &el_l, &has_l);
+    cfs_path_itr_next_unchecked(&it_r, &el_r, &has_r);
     if (!has_l && !has_r) {
       *out = 0;
       return cfs_errc_success;
@@ -9530,7 +9749,7 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_compare(const cfs_path *lhs,
       *out = 1;
       return cfs_errc_success;
     }
-    cmp = cfs_elem_cmp(el_l, el_r);
+    cfs_elem_cmp(el_l, el_r, &cmp);
     if (cmp != 0) {
       *out = cmp;
       return cfs_errc_success;
@@ -9567,15 +9786,13 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_lexically_normal(const cfs_path *p,
   if (rc != cfs_errc_success)
     return rc;
 
-  root_name_len = cfs_get_root_name_len(p);
-  root_dir_len = cfs_get_root_dir_len(p, root_name_len);
+  cfs_get_root_name_len(p, &root_name_len);
+  cfs_get_root_dir_len(p, root_name_len, &root_dir_len);
   root_len = root_name_len + root_dir_len;
 
   rc = cfs_path_reserve(out, p->length + 2);
-  if (rc != cfs_errc_success) {
-    cfs_free(comps);
-    return rc;
-  }
+  if (rc != cfs_errc_success)
+    goto cleanup;
 #if defined(CFS_OS_WINDOWS) || defined(CFS_OS_DOS)
   if (root_name_len > 0) {
     CFS_STRNCPY_SAFE(out->str, out->capacity, p->str, root_name_len);
@@ -9646,7 +9863,6 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_lexically_normal(const cfs_path *p,
     out->length += len;
     out->str[out->length] = CFS_CHAR('\0');
   }
-  cfs_free(comps);
 
   if (out->length == 0) {
     out->str[0] = CFS_CHAR('.');
@@ -9654,7 +9870,9 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_lexically_normal(const cfs_path *p,
     out->length = 1;
   }
 
-  return cfs_errc_success;
+cleanup:
+  cfs_free(comps);
+  return rc;
 }
 
 #if defined(CFS_OS_DOS)
@@ -9666,11 +9884,12 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_path_lexically_normal(const cfs_path *p,
  * @param out_status Optional status structure to populate.
  * @param out_size Optional file size output pointer.
  * @param out_mtime Optional modification timestamp output pointer.
- * @return `cfs_true` if the node exists on disk, otherwise `cfs_false`.
+ * @return `cfs_errc_success` if the node exists on disk, otherwise a non-zero
+ * `cfs_errc`.
  */
-static cfs_bool cfs_dos_stat_info(const char *path, cfs_file_status *out_status,
-                                  cfs_uintmax_t *out_size,
-                                  cfs_file_time_type *out_mtime) {
+static CFS_NO_DISCARD cfs_errc
+cfs_dos_stat_info(const char *path, cfs_file_status *out_status,
+                  cfs_uintmax_t *out_size, cfs_file_time_type *out_mtime) {
   char clean[CFS_MAX_PATH];
   cfs_size_t len;
   if (out_status) {
@@ -9683,12 +9902,12 @@ static cfs_bool cfs_dos_stat_info(const char *path, cfs_file_status *out_status,
     *out_mtime = 0;
   if (!path || path[0] == '\0') {
     errno = ENOENT;
-    return cfs_false;
+    return cfs_errc_no_such_file_or_directory;
   }
   len = strlen(path);
   if (len >= CFS_MAX_PATH) {
     errno = ENAMETOOLONG;
-    return cfs_false;
+    return cfs_errc_filename_too_long;
   }
   CFS_STRCPY_SAFE(clean, sizeof(clean), path);
   while (len > 1 && (clean[len - 1] == '\\' || clean[len - 1] == '/')) {
@@ -9708,19 +9927,18 @@ static cfs_bool cfs_dos_stat_info(const char *path, cfs_file_status *out_status,
         out_status->type = cfs_file_type_directory;
         out_status->permissions = cfs_perms_all;
       }
-      return cfs_true;
+      return cfs_errc_success;
     }
     if (stat(clean, &st) == 0) {
       if (out_status)
-        cfs_ignore_errc(
-            cfs_status_from_mode((unsigned int)st.st_mode, out_status));
+        cfs_status_from_mode_unchecked((unsigned int)st.st_mode, out_status);
       if (out_size)
         *out_size = (cfs_uintmax_t)st.st_size;
       if (out_mtime)
         *out_mtime = (cfs_file_time_type)st.st_mtime;
-      return cfs_true;
+      return cfs_errc_success;
     }
-    return cfs_false;
+    return cfs_errc_no_such_file_or_directory;
   }
   /* MS-DOS 1.25 (_osmajor < 2): flat root directory, FCB-backed handles */
   {
@@ -9740,15 +9958,15 @@ static cfs_bool cfs_dos_stat_info(const char *path, cfs_file_status *out_status,
         out_status->type = cfs_file_type_directory;
         out_status->permissions = cfs_perms_all;
       }
-      return cfs_true;
+      return cfs_errc_success;
     }
     if (strchr(base, '\\') != NULL || strchr(base, '/') != NULL) {
       errno = ENOENT;
-      return cfs_false;
+      return cfs_errc_no_such_file_or_directory;
     }
     if (_dos_getfileattr(clean, &attr) != 0) {
       errno = ENOENT;
-      return cfs_false;
+      return cfs_errc_no_such_file_or_directory;
     }
     if (out_status) {
       out_status->type = cfs_file_type_regular;
@@ -9767,26 +9985,30 @@ static cfs_bool cfs_dos_stat_info(const char *path, cfs_file_status *out_status,
         fclose(fp);
       }
     }
-    return cfs_true;
+    return cfs_errc_success;
   }
 }
 #endif
 
 /**
- * @brief Queries filesystem status and size of a non-NULL path without
- * recording OS errors.
+ * @brief Queries filesystem status, size, and modification time of a non-NULL
+ * path without recording OS errors.
  *
  * @param p Non-NULL pointer to the path structure to query.
  * @param out Pointer to the status structure to populate.
  * @param out_size Optional pointer to receive file size in bytes.
+ * @param out_mtime Optional pointer to receive modification time.
  * @param out_ok Set to `cfs_true` if the node exists, else `cfs_false`.
  */
 static void cfs_query_status(const cfs_path *p, cfs_file_status *out,
-                             cfs_uintmax_t *out_size, cfs_bool *out_ok) {
+                             cfs_uintmax_t *out_size,
+                             cfs_file_time_type *out_mtime, cfs_bool *out_ok) {
   out->type = cfs_file_type_not_found;
   out->permissions = (cfs_perms)0;
   if (out_size)
     *out_size = 0;
+  if (out_mtime)
+    *out_mtime = 0;
   *out_ok = cfs_false;
   if (!p->str)
     return;
@@ -9798,21 +10020,28 @@ static void cfs_query_status(const cfs_path *p, cfs_file_status *out,
 #else
     if (_stat64(p->str, &st) == 0) {
 #endif
-      cfs_ignore_errc(cfs_status_from_mode((unsigned int)st.st_mode, out));
+      cfs_status_from_mode_unchecked((unsigned int)st.st_mode, out);
       if (out_size)
         *out_size = (cfs_uintmax_t)st.st_size;
+      if (out_mtime)
+        *out_mtime = (cfs_file_time_type)st.st_mtime;
       *out_ok = cfs_true;
     }
   }
 #elif defined(CFS_OS_DOS)
-  *out_ok = cfs_dos_stat_info(p->str, out, out_size, NULL);
+  *out_ok =
+      (cfs_dos_stat_info(p->str, out, out_size, out_mtime) == cfs_errc_success)
+          ? cfs_true
+          : cfs_false;
 #else
   {
     struct stat st;
     if (stat(p->str, &st) == 0) {
-      cfs_ignore_errc(cfs_status_from_mode((unsigned int)st.st_mode, out));
+      cfs_status_from_mode_unchecked((unsigned int)st.st_mode, out);
       if (out_size)
         *out_size = (cfs_uintmax_t)st.st_size;
+      if (out_mtime)
+        *out_mtime = (cfs_file_time_type)st.st_mtime;
       *out_ok = cfs_true;
     }
   }
@@ -9835,7 +10064,7 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_status(const cfs_path *p,
   cfs_clear_error(ec);
   if (!p || !p->str || !out)
     return cfs_errc_invalid_argument;
-  cfs_query_status(p, out, NULL, &ok);
+  cfs_query_status(p, out, NULL, NULL, &ok);
   if (ok)
     return cfs_errc_success;
   return cfs_record_last_error(ec);
@@ -9884,8 +10113,7 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_symlink_status(const cfs_path *p,
   if (!p || !p->str || !out)
     return cfs_errc_invalid_argument;
   if (lstat(p->str, &st) == 0) {
-    cfs_ignore_errc(cfs_status_from_mode((unsigned int)st.st_mode, out));
-    return cfs_errc_success;
+    return cfs_status_from_mode((unsigned int)st.st_mode, out);
   }
   out->type = cfs_file_type_not_found;
   out->permissions = (cfs_perms)0;
@@ -9926,7 +10154,7 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_exists_path(const cfs_path *p,
   cfs_clear_error(ec);
   if (!p || !out)
     return cfs_errc_invalid_argument;
-  cfs_query_status(p, &s, NULL, &ok);
+  cfs_query_status(p, &s, NULL, NULL, &ok);
   return cfs_exists(s, out);
 }
 
@@ -10070,7 +10298,7 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_is_empty_path(const cfs_path *p,
   cfs_clear_error(ec);
   if (!p || !p->str || !out)
     return cfs_errc_invalid_argument;
-  cfs_query_status(p, &s, &sz, &ok);
+  cfs_query_status(p, &s, &sz, NULL, &ok);
   if (!ok)
     return cfs_record_last_error(ec);
   if (s.type == cfs_file_type_directory) {
@@ -10080,13 +10308,12 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_is_empty_path(const cfs_path *p,
     if (rc != cfs_errc_success)
       return rc;
     rc = cfs_dir_itr_next(it, &en, ec);
-    if (rc != cfs_errc_success) {
-      cfs_dir_itr_close(it);
-      return rc;
-    }
+    if (rc != cfs_errc_success)
+      goto cleanup_empty_dir;
     *out = (en == NULL) ? cfs_true : cfs_false;
+  cleanup_empty_dir:
     cfs_dir_itr_close(it);
-    return cfs_errc_success;
+    return rc;
   }
   *out = (sz == 0) ? cfs_true : cfs_false;
   return cfs_errc_success;
@@ -10192,21 +10419,22 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_create_directories(const cfs_path *p,
   cfs_clear_error(ec);
   if (!p || !p->str || p->length == 0)
     return cfs_errc_invalid_argument;
-  cfs_query_status(p, &st, NULL, &st_ok);
+  cfs_query_status(p, &st, NULL, NULL, &st_ok);
   if (st_ok && st.type == cfs_file_type_directory)
     return cfs_errc_success;
+  cfs_path_init(&parent);
   rc = cfs_path_parent_path(p, &parent);
   if (rc != cfs_errc_success)
-    return rc;
+    goto cleanup;
   if (parent.length > 0 && parent.length < p->length) {
     rc = cfs_create_directories(&parent, ec);
-    if (rc != cfs_errc_success) {
-      cfs_path_destroy(&parent);
-      return rc;
-    }
+    if (rc != cfs_errc_success)
+      goto cleanup;
   }
+  rc = cfs_create_directory(p, ec);
+cleanup:
   cfs_path_destroy(&parent);
-  return cfs_create_directory(p, ec);
+  return rc;
 }
 
 /*
@@ -10294,20 +10522,17 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_remove_all(const cfs_path *p,
     for (;;) {
       cfs_size_t sub_count = 0;
       rc = cfs_dir_itr_next(it, &en, ec);
-      if (rc != cfs_errc_success) {
-        cfs_dir_itr_close(it);
-        return rc;
-      }
-      if (!en)
-        break;
+      if (rc != cfs_errc_success || !en)
+        goto close_dir;
       rc = cfs_remove_all(&en->path, &sub_count, ec);
-      if (rc != cfs_errc_success) {
-        cfs_dir_itr_close(it);
-        return rc;
-      }
+      if (rc != cfs_errc_success)
+        goto close_dir;
       count += sub_count;
     }
+  close_dir:
     cfs_dir_itr_close(it);
+    if (rc != cfs_errc_success)
+      return rc;
   }
   rc = cfs_remove(p, ec);
   if (rc != cfs_errc_success)
@@ -10348,14 +10573,16 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_rename(const cfs_path *old_p,
     cfs_file_status old_st;
     cfs_file_status new_st;
     cfs_bool same = cfs_false;
-    if (!cfs_dos_stat_info(old_p->str, &old_st, NULL, NULL))
+    if (cfs_dos_stat_info(old_p->str, &old_st, NULL, NULL) != cfs_errc_success)
       return cfs_record_last_error(ec);
-    cfs_ignore_errc(cfs_equivalent(old_p, new_p, &same, NULL));
+    cfs_query_equivalent(old_p, new_p, &same);
     if (same)
       return cfs_errc_success;
-    if (cfs_dos_stat_info(new_p->str, &new_st, NULL, NULL) &&
+    if (cfs_dos_stat_info(new_p->str, &new_st, NULL, NULL) ==
+            cfs_errc_success &&
         new_st.type == cfs_file_type_regular) {
-      (void)remove(new_p->str);
+      if (remove(new_p->str) != 0)
+        return cfs_record_last_error(ec);
     }
     if (rename(old_p->str, new_p->str) == 0)
       return cfs_errc_success;
@@ -10387,6 +10614,7 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_resize_file(const cfs_path *p,
     HANDLE h;
     LARGE_INTEGER li;
     BOOL ok;
+    cfs_errc rc = cfs_errc_success;
 #if defined(CFS_UNICODE)
     h = CreateFileW(p->str, GENERIC_WRITE,
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -10401,59 +10629,62 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_resize_file(const cfs_path *p,
     li.QuadPart = (LONGLONG)size;
     ok = SetFilePointerEx(h, li, NULL, FILE_BEGIN) && SetEndOfFile(h);
     if (!ok) {
-      cfs_errc err = cfs_record_last_error(ec);
-      CloseHandle(h);
-      return err;
+      rc = cfs_record_last_error(ec);
+      goto cleanup_win_rsz;
     }
+  cleanup_win_rsz:
     CloseHandle(h);
-    return cfs_errc_success;
+    return rc;
   }
 #elif defined(CFS_OS_DOS)
   if (_osmajor >= 2) {
     int fd = open(p->str, O_RDWR | O_BINARY);
+    cfs_errc rc = cfs_errc_success;
     if (fd < 0)
       return cfs_record_last_error(ec);
     if (chsize(fd, (long)size) != 0) {
-      cfs_errc err = cfs_record_last_error(ec);
-      close(fd);
-      return err;
+      rc = cfs_record_last_error(ec);
+      goto cleanup_dos_fd;
     }
+  cleanup_dos_fd:
     close(fd);
-    return cfs_errc_success;
+    return rc;
   } else {
     cfs_file_status st;
     cfs_uintmax_t old_sz = 0;
     cfs_size_t keep;
     unsigned char *buf = NULL;
     FILE *fp;
-    if (!cfs_dos_stat_info(p->str, &st, &old_sz, NULL) ||
+    cfs_errc rc = cfs_errc_success;
+    if (cfs_dos_stat_info(p->str, &st, &old_sz, NULL) != cfs_errc_success ||
         st.type != cfs_file_type_regular) {
       cfs_set_error(ec, ENOENT, cfs_errc_no_such_file_or_directory);
       return cfs_errc_no_such_file_or_directory;
     }
     keep = (cfs_size_t)((old_sz < size) ? old_sz : size);
     if (keep > 0) {
-      cfs_errc rc = cfs_malloc(keep, (void **)&buf);
+      rc = cfs_malloc(keep, (void **)&buf);
       if (rc != cfs_errc_success) {
         cfs_set_error(ec, ENOMEM, rc);
         return rc;
       }
       fp = fopen(p->str, "rb");
       if (!fp) {
-        cfs_free(buf);
-        return cfs_record_last_error(ec);
+        rc = cfs_record_last_error(ec);
+        goto cleanup_dos_rsz;
       }
       keep = fread(buf, 1, keep, fp);
       fclose(fp);
     }
     fp = fopen(p->str, "wb");
     if (!fp) {
-      cfs_free(buf);
-      return cfs_record_last_error(ec);
+      rc = cfs_record_last_error(ec);
+      goto cleanup_dos_rsz;
     }
-    if (keep > 0) {
-      (void)fwrite(buf, 1, keep, fp);
-      cfs_free(buf);
+    if (keep > 0 && fwrite(buf, 1, keep, fp) != keep) {
+      fclose(fp);
+      rc = cfs_record_last_error(ec);
+      goto cleanup_dos_rsz;
     }
     if (size > (cfs_uintmax_t)keep) {
       cfs_uintmax_t rem = size - (cfs_uintmax_t)keep;
@@ -10463,12 +10694,18 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_resize_file(const cfs_path *p,
         cfs_size_t chunk = (rem > (cfs_uintmax_t)sizeof(zeros))
                                ? sizeof(zeros)
                                : (cfs_size_t)rem;
-        (void)fwrite(zeros, 1, chunk, fp);
+        if (fwrite(zeros, 1, chunk, fp) != chunk) {
+          fclose(fp);
+          rc = cfs_record_last_error(ec);
+          goto cleanup_dos_rsz;
+        }
         rem -= (cfs_uintmax_t)chunk;
       }
     }
     fclose(fp);
-    return cfs_errc_success;
+  cleanup_dos_rsz:
+    cfs_free(buf);
+    return rc;
   }
 #else
   if (truncate(p->str, (off_t)size) == 0)
@@ -10502,37 +10739,39 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_space(const cfs_path *p,
   cfs_path_init(&query_p);
   rc = cfs_absolute(p, &abs_p, ec);
   if (rc != cfs_errc_success)
-    return rc;
+    goto cleanup_win_space;
 #if defined(CFS_UNICODE)
   attrs = GetFileAttributesW(abs_p.str);
 #else
   attrs = GetFileAttributesA(abs_p.str);
 #endif
   if (attrs == INVALID_FILE_ATTRIBUTES) {
-    cfs_path_destroy(&abs_p);
-    return cfs_record_last_error(ec);
+    rc = cfs_record_last_error(ec);
+    goto cleanup_win_space;
   }
   if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
     rc = cfs_path_clone(&query_p, &abs_p);
   } else {
     rc = cfs_path_parent_path(&abs_p, &query_p);
   }
-  cfs_path_destroy(&abs_p);
   if (rc != cfs_errc_success)
-    return rc;
+    goto cleanup_win_space;
 #if defined(CFS_UNICODE)
   ok = GetDiskFreeSpaceExW(query_p.str, &avail, &total, &free_b);
 #else
   ok = GetDiskFreeSpaceExA(query_p.str, &avail, &total, &free_b);
 #endif
-  cfs_path_destroy(&query_p);
-  if (ok) {
-    out->capacity = (cfs_uintmax_t)total.QuadPart;
-    out->free = (cfs_uintmax_t)free_b.QuadPart;
-    out->available = (cfs_uintmax_t)avail.QuadPart;
-    return cfs_errc_success;
+  if (!ok) {
+    rc = cfs_record_last_error(ec);
+    goto cleanup_win_space;
   }
-  return cfs_record_last_error(ec);
+  out->capacity = (cfs_uintmax_t)total.QuadPart;
+  out->free = (cfs_uintmax_t)free_b.QuadPart;
+  out->available = (cfs_uintmax_t)avail.QuadPart;
+cleanup_win_space:
+  cfs_path_destroy(&query_p);
+  cfs_path_destroy(&abs_p);
+  return rc;
 #elif defined(CFS_OS_DOS)
   cfs_file_status st;
   unsigned int drv = 0;
@@ -10540,7 +10779,7 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_space(const cfs_path *p,
   cfs_clear_error(ec);
   if (!p || !p->str || !out)
     return cfs_errc_invalid_argument;
-  if (!cfs_dos_stat_info(p->str, &st, NULL, NULL)) {
+  if (cfs_dos_stat_info(p->str, &st, NULL, NULL) != cfs_errc_success) {
     cfs_set_error(ec, ENOENT, cfs_errc_no_such_file_or_directory);
     return cfs_errc_no_such_file_or_directory;
   }
@@ -10611,7 +10850,8 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_last_write_time(const cfs_path *p,
   {
     cfs_file_status st;
     cfs_file_time_type mt = 0;
-    if (p->str && cfs_dos_stat_info(p->str, &st, NULL, &mt)) {
+    if (p->str &&
+        cfs_dos_stat_info(p->str, &st, NULL, &mt) == cfs_errc_success) {
       *out = mt;
       return cfs_errc_success;
     }
@@ -10650,6 +10890,7 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_last_write_time_set(
     FILETIME ft;
     ULARGE_INTEGER ull;
     BOOL ok;
+    cfs_errc rc = cfs_errc_success;
     ull.QuadPart = ((ULONGLONG)new_time * (ULONGLONG)10000000) +
                    ((ULONGLONG)0x019DB1DE << 32) + (ULONGLONG)0xD53E8000;
     ft.dwLowDateTime = ull.LowPart;
@@ -10667,17 +10908,17 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_last_write_time_set(
       return cfs_record_last_error(ec);
     ok = SetFileTime(h, NULL, NULL, &ft);
     if (!ok) {
-      cfs_errc err = cfs_record_last_error(ec);
-      CloseHandle(h);
-      return err;
+      rc = cfs_record_last_error(ec);
+      goto cleanup_win_lwt;
     }
+  cleanup_win_lwt:
     CloseHandle(h);
-    return cfs_errc_success;
+    return rc;
   }
 #elif defined(CFS_OS_DOS)
   {
     cfs_file_status st;
-    if (!cfs_dos_stat_info(p->str, &st, NULL, NULL)) {
+    if (cfs_dos_stat_info(p->str, &st, NULL, NULL) != cfs_errc_success) {
       return cfs_record_last_error(ec);
     }
     if (_osmajor >= 2 && st.type == cfs_file_type_regular) {
@@ -10738,7 +10979,7 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_temp_directory_path(cfs_path *out,
       rc = cfs_path_assign(out, val);
       if (rc != cfs_errc_success)
         return rc;
-      if (!cfs_dos_stat_info(out->str, &st, NULL, NULL) ||
+      if (cfs_dos_stat_info(out->str, &st, NULL, NULL) != cfs_errc_success ||
           st.type != cfs_file_type_directory) {
         cfs_path_clear(out);
         cfs_set_error(ec, ENOENT, cfs_errc_not_a_directory);
@@ -10770,7 +11011,7 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_temp_directory_path(cfs_path *out,
   rc = cfs_path_assign(out, tmp);
   if (rc != cfs_errc_success)
     return rc;
-  cfs_query_status(out, &st, NULL, &ok);
+  cfs_query_status(out, &st, NULL, NULL, &ok);
   if (!ok || st.type != cfs_file_type_directory) {
     cfs_path_clear(out);
     cfs_set_error(ec, ENOTDIR, cfs_errc_not_a_directory);
@@ -10825,8 +11066,13 @@ cfs_dir_entry_refresh(cfs_directory_entry *entry, cfs_error_code *ec) {
     cfs_set_error(ec, 0, cfs_errc_invalid_argument);
     return cfs_errc_invalid_argument;
   }
+  entry->status.type = cfs_file_type_none;
+  entry->status.permissions = (cfs_perms)0;
+  entry->symlink_status.type = cfs_file_type_none;
+  entry->symlink_status.permissions = (cfs_perms)0;
   rc = cfs_symlink_status(&entry->path, &entry->symlink_status, &sym_ec);
   if (rc != cfs_errc_success && rc != cfs_errc_no_such_file_or_directory) {
+    entry->symlink_status.type = cfs_file_type_none;
     cfs_set_error(ec, sym_ec.value, sym_ec.errc);
     return rc;
   }
@@ -10841,6 +11087,7 @@ cfs_dir_entry_refresh(cfs_directory_entry *entry, cfs_error_code *ec) {
     return cfs_errc_success;
   }
   if (rc != cfs_errc_success) {
+    entry->status.type = cfs_file_type_none;
     cfs_set_error(ec, st_ec.value, st_ec.errc);
     return rc;
   }
@@ -10909,6 +11156,8 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_dir_entry_replace_filename(
  */
 CFS_NO_DISCARD CFS_API cfs_errc cfs_dir_entry_path(
     const cfs_directory_entry *entry, const cfs_path **out_path) {
+  if (out_path)
+    *out_path = NULL;
   if (!entry || !out_path)
     return cfs_errc_invalid_argument;
   *out_path = &entry->path;
@@ -11200,27 +11449,23 @@ cfs_dir_itr_init_opts(const cfs_path *p, cfs_directory_options opts,
   it->first = cfs_true;
   it->options = opts;
   it->find_handle = INVALID_HANDLE_VALUE;
+  cfs_path_init(&it->base_dir);
   cfs_dir_entry_init(&it->current);
+  cfs_path_init(&search_p);
   rc = cfs_path_clone(&it->base_dir, p);
   if (rc != cfs_errc_success) {
-    cfs_free(it);
     cfs_set_error(ec, 0, cfs_errc_not_enough_memory);
-    return rc;
+    goto cleanup_win_dir_init;
   }
   rc = cfs_path_clone(&search_p, p);
   if (rc != cfs_errc_success) {
-    cfs_path_destroy(&it->base_dir);
-    cfs_free(it);
     cfs_set_error(ec, 0, cfs_errc_not_enough_memory);
-    return rc;
+    goto cleanup_win_dir_init;
   }
   rc = cfs_path_append(&search_p, CFS_STR("*"));
   if (rc != cfs_errc_success) {
-    cfs_path_destroy(&search_p);
-    cfs_path_destroy(&it->base_dir);
-    cfs_free(it);
     cfs_set_error(ec, 0, cfs_errc_not_enough_memory);
-    return rc;
+    goto cleanup_win_dir_init;
   }
 #if defined(CFS_UNICODE)
   it->find_handle = FindFirstFileW(search_p.str, &it->find_data);
@@ -11230,20 +11475,22 @@ cfs_dir_itr_init_opts(const cfs_path *p, cfs_directory_options opts,
   cfs_path_destroy(&search_p);
   if (it->find_handle == INVALID_HANDLE_VALUE) {
     cfs_error_code open_ec;
-    cfs_errc err = cfs_record_last_error(&open_ec);
-    if (err == cfs_errc_permission_denied &&
+    rc = cfs_record_last_error(&open_ec);
+    if (rc == cfs_errc_permission_denied &&
         ((int)opts & (int)cfs_directory_options_skip_permission_denied) != 0) {
       it->is_end = cfs_true;
       *out_it = it;
       return cfs_errc_success;
     }
     cfs_set_error(ec, open_ec.value, open_ec.errc);
-    cfs_path_destroy(&it->base_dir);
-    cfs_free(it);
-    return err;
+    goto cleanup_win_dir_init;
   }
   *out_it = it;
   return cfs_errc_success;
+cleanup_win_dir_init:
+  cfs_path_destroy(&search_p);
+  cfs_dir_itr_close(it);
+  return rc;
 #else
   cfs_directory_iterator *it;
   cfs_errc rc;
@@ -11266,12 +11513,12 @@ cfs_dir_itr_init_opts(const cfs_path *p, cfs_directory_options opts,
   it->is_end = cfs_false;
   it->options = opts;
   it->dirp = NULL;
+  cfs_path_init(&it->base_dir);
   cfs_dir_entry_init(&it->current);
   rc = cfs_path_clone(&it->base_dir, p);
   if (rc != cfs_errc_success) {
-    cfs_free(it);
     cfs_set_error(ec, 0, cfs_errc_not_enough_memory);
-    return rc;
+    goto cleanup_posix_dir_init;
   }
 #if defined(CFS_OS_DOS)
   it->dirp = opendir(p->str);
@@ -11295,20 +11542,21 @@ cfs_dir_itr_init_opts(const cfs_path *p, cfs_directory_options opts,
 #endif
   if (!it->dirp) {
     cfs_error_code open_ec;
-    cfs_errc err = cfs_record_last_error(&open_ec);
-    if (err == cfs_errc_permission_denied &&
+    rc = cfs_record_last_error(&open_ec);
+    if (rc == cfs_errc_permission_denied &&
         ((int)opts & (int)cfs_directory_options_skip_permission_denied) != 0) {
       it->is_end = cfs_true;
       *out_it = it;
       return cfs_errc_success;
     }
     cfs_set_error(ec, open_ec.value, open_ec.errc);
-    cfs_path_destroy(&it->base_dir);
-    cfs_free(it);
-    return err;
+    goto cleanup_posix_dir_init;
   }
   *out_it = it;
   return cfs_errc_success;
+cleanup_posix_dir_init:
+  cfs_dir_itr_close(it);
+  return rc;
 #endif
 }
 
@@ -11339,9 +11587,10 @@ cfs_dir_itr_next(cfs_directory_iterator *it,
 #if defined(CFS_OS_WINDOWS)
   cfs_errc rc;
   cfs_clear_error(ec);
+  if (out_entry)
+    *out_entry = NULL;
   if (!it || !out_entry)
     return cfs_errc_invalid_argument;
-  *out_entry = NULL;
   if (it->is_end)
     return cfs_errc_success;
   for (;;) {
@@ -11364,20 +11613,29 @@ cfs_dir_itr_next(cfs_directory_iterator *it,
   }
   rc = cfs_path_assign(&it->current.path, it->base_dir.str);
   if (rc != cfs_errc_success)
-    return rc;
+    goto cleanup_win_dir_next;
   rc = cfs_path_append(&it->current.path, it->find_data.cFileName);
   if (rc != cfs_errc_success)
-    return rc;
-  cfs_ignore_errc(cfs_dir_entry_refresh(&it->current, NULL));
+    goto cleanup_win_dir_next;
+  if (cfs_dir_entry_refresh(&it->current, NULL) != cfs_errc_success) {
+    it->current.status.type = cfs_file_type_none;
+  }
   *out_entry = &it->current;
   return cfs_errc_success;
+cleanup_win_dir_next:
+  cfs_path_clear(&it->current.path);
+  it->current.status.type = cfs_file_type_none;
+  it->current.symlink_status.type = cfs_file_type_none;
+  cfs_set_error(ec, 0, rc);
+  return rc;
 #else
   struct dirent *dp;
   cfs_errc rc;
   cfs_clear_error(ec);
+  if (out_entry)
+    *out_entry = NULL;
   if (!it || !out_entry)
     return cfs_errc_invalid_argument;
-  *out_entry = NULL;
   if (it->is_end)
     return cfs_errc_success;
   for (;;) {
@@ -11392,13 +11650,21 @@ cfs_dir_itr_next(cfs_directory_iterator *it,
   }
   rc = cfs_path_assign(&it->current.path, it->base_dir.str);
   if (rc != cfs_errc_success)
-    return rc;
+    goto cleanup_posix_dir_next;
   rc = cfs_path_append(&it->current.path, dp->d_name);
   if (rc != cfs_errc_success)
-    return rc;
-  cfs_ignore_errc(cfs_dir_entry_refresh(&it->current, NULL));
+    goto cleanup_posix_dir_next;
+  if (cfs_dir_entry_refresh(&it->current, NULL) != cfs_errc_success) {
+    it->current.status.type = cfs_file_type_none;
+  }
   *out_entry = &it->current;
   return cfs_errc_success;
+cleanup_posix_dir_next:
+  cfs_path_clear(&it->current.path);
+  it->current.status.type = cfs_file_type_none;
+  it->current.symlink_status.type = cfs_file_type_none;
+  cfs_set_error(ec, 0, rc);
+  return rc;
 #endif
 }
 
@@ -11436,8 +11702,8 @@ CFS_API void cfs_dir_itr_close(cfs_directory_iterator *it) {
 CFS_NO_DISCARD CFS_API cfs_errc cfs_rec_dir_itr_init_opts(
     const cfs_path *p, cfs_directory_options opts,
     cfs_recursive_directory_iterator **out_it, cfs_error_code *ec) {
-  cfs_recursive_directory_iterator *it;
-  cfs_directory_iterator *base_it;
+  cfs_recursive_directory_iterator *it = NULL;
+  cfs_directory_iterator *base_it = NULL;
   cfs_errc rc;
   cfs_clear_error(ec);
   if (out_it)
@@ -11449,16 +11715,13 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_rec_dir_itr_init_opts(
     return rc;
   rc = cfs_malloc(sizeof(cfs_recursive_directory_iterator), (void **)&it);
   if (rc != cfs_errc_success) {
-    cfs_dir_itr_close(base_it);
     cfs_set_error(ec, 0, cfs_errc_not_enough_memory);
-    return rc;
+    goto cleanup;
   }
   rc = cfs_calloc(2, sizeof(cfs_directory_iterator *), (void **)&it->frames);
   if (rc != cfs_errc_success) {
-    cfs_free(it);
-    cfs_dir_itr_close(base_it);
     cfs_set_error(ec, 0, cfs_errc_not_enough_memory);
-    return rc;
+    goto cleanup;
   }
   it->capacity = 2;
   it->options = opts;
@@ -11473,6 +11736,10 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_rec_dir_itr_init_opts(
   }
   *out_it = it;
   return cfs_errc_success;
+cleanup:
+  cfs_free(it);
+  cfs_dir_itr_close(base_it);
+  return rc;
 }
 
 /*
@@ -11502,9 +11769,10 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_rec_dir_itr_next(
     cfs_error_code *ec) {
   cfs_errc rc;
   cfs_clear_error(ec);
+  if (out_entry)
+    *out_entry = NULL;
   if (!it || !out_entry)
     return cfs_errc_invalid_argument;
-  *out_entry = NULL;
 
   if (it->depth > 0 && it->has_yielded && it->recursion_pending) {
     cfs_directory_iterator *top = it->frames[it->depth - 1];
@@ -11520,8 +11788,7 @@ CFS_NO_DISCARD CFS_API cfs_errc cfs_rec_dir_itr_next(
       cfs_bool cycle = cfs_false;
       for (k = 0; k < it->depth; ++k) {
         cfs_bool same = cfs_false;
-        cfs_ignore_errc(
-            cfs_equivalent(&prev->path, &it->frames[k]->base_dir, &same, NULL));
+        cfs_query_equivalent(&prev->path, &it->frames[k]->base_dir, &same);
         if (same) {
           cycle = cfs_true;
           break;

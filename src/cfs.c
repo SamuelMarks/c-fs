@@ -9,6 +9,7 @@
 #endif
 /** \brief Internal Macro CFS_IMPLEMENTATION */
 #define CFS_IMPLEMENTATION
+#include <stdio.h>
 #include <stdlib.h>
 #if defined(__EMSCRIPTEN__) && defined(CFS_MULTITHREADED)
 #include <pthread.h>
@@ -72,6 +73,8 @@ extern CFS_API_FWD int g_cfs_rw_fail;
 extern CFS_API_FWD int g_cfs_spawn_fail;
 /** @brief Flag to simulate `waitpid` failure. */
 extern CFS_API_FWD int g_cfs_waitpid_fail;
+/** @brief Flag to simulate `fwrite` failure. */
+extern CFS_API_FWD int g_cfs_fwrite_fail;
 
 /** \brief Internal Macro malloc */
 #define malloc(s) ((g_cfs_malloc_fail > 0 && --g_cfs_malloc_fail == 0) ? NULL : malloc(s))
@@ -91,6 +94,8 @@ extern CFS_API_FWD int g_cfs_waitpid_fail;
 #define write(fd, b, n) ((g_cfs_rw_fail > 0 && --g_cfs_rw_fail == 0) ? (ssize_t)-1 : write((fd), (b), (n)))
 /** @brief Internal Macro read */
 #define read(fd, b, n) ((g_cfs_rw_fail > 0 && --g_cfs_rw_fail == 0) ? (ssize_t)-1 : read((fd), (b), (n)))
+/** @brief Internal Macro fwrite */
+#define fwrite(p, s, n, f) (g_cfs_fwrite_fail ? (size_t)0 : fwrite((p), (s), (n), (f)))
 #if !defined(__EMSCRIPTEN__)
 /** @brief Internal Macro posix_spawn */
 #define posix_spawn(p, path, fa, sa, av, ev) (g_cfs_spawn_fail ? 2 : posix_spawn((p), (path), (fa), (sa), (av), (ev)))
@@ -112,7 +117,6 @@ extern CFS_API_FWD int g_cfs_waitpid_fail;
 #include "cfs/cfs.h"
 #include "cfs/log.h"
 #include <stdarg.h>
-#include <stdio.h>
 /* clang-format on */
 
 #if defined(CFS_ENABLE_FAULT_INJECTION)
@@ -136,6 +140,8 @@ CFS_API int g_cfs_rw_fail = 0;
 CFS_API int g_cfs_spawn_fail = 0;
 /** @brief Global flag to simulate waitpid failure in tests. */
 CFS_API int g_cfs_waitpid_fail = 0;
+/** @brief Global flag to simulate fwrite failure in tests. */
+CFS_API int g_cfs_fwrite_fail = 0;
 #endif /* CFS_ENABLE_FAULT_INJECTION */
 
 /**

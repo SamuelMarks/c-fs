@@ -39,15 +39,13 @@ CFS_NO_DISCARD cfs_errc cfs_test_interop_before(cfs_bool *out_empty) {
     return cfs_errc_invalid_argument;
   }
 
+  cfs_path_init(&p);
   rc = cfs_path_init_str(&p, CFS_STR("interop_before"));
   if (rc != cfs_errc_success) {
-    return rc;
+    goto cleanup;
   }
   rc = cfs_path_is_empty(&p, out_empty);
-  if (rc != cfs_errc_success) {
-    cfs_path_destroy(&p);
-    return rc;
-  }
+cleanup:
   cfs_path_destroy(&p);
-  return cfs_errc_success;
+  return rc;
 }
