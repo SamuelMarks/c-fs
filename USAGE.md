@@ -141,29 +141,29 @@ static void on_file_size_complete(cfs_request_t *req, void *user_data) {
 
 int main(void) {
     cfs_runtime_config config;
-    cfs_runtime_t *rt;
+    cfs_runtime_t *rt = NULL;
     cfs_path p;
     cfs_error_code ec;
     cfs_bool done = cfs_false;
+    int exit_code = 1;
+
+    cfs_path_init(&p);
 
     /* 1. Setup Runtime */
     config.mode = cfs_modality_async;
     config.thread_pool_size = 4;
     config.ipc_path = NULL;
     if (cfs_runtime_init(&config, &rt, &ec) != cfs_errc_success) {
-        return 1;
+        goto cleanup;
     }
 
     /* 2. Dispatch Task */
     if (cfs_path_init_str(&p, CFS_STR("huge_file.bin")) != cfs_errc_success) {
-        cfs_runtime_destroy(rt);
-        return 1;
+        goto cleanup;
     }
     if (cfs_file_size_async(rt, &p, on_file_size_complete, &done) !=
         cfs_errc_success) {
-        cfs_path_destroy(&p);
-        cfs_runtime_destroy(rt);
-        return 1;
+        goto cleanup;
     }
 
     /* 3. Main Application Loop */
@@ -174,10 +174,12 @@ int main(void) {
         }
         /* Simulate frame work */
     }
+    exit_code = 0;
 
+cleanup:
     /* 4. Cleanup */
     cfs_path_destroy(&p);
     cfs_runtime_destroy(rt);
-    return 0;
+    return exit_code;
 }
 ```

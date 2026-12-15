@@ -50,10 +50,18 @@ cfs_add_test_executable(cfs_test
 target_compile_definitions(cfs_test PRIVATE CFS_ENABLE_FAULT_INJECTION)
 target_link_libraries(cfs_test PRIVATE cfs_greatest)
 
+cfs_add_test_executable(cfs_cleanup_test
+    test_cleanup.c
+)
+target_compile_definitions(cfs_cleanup_test PRIVATE CFS_ENABLE_FAULT_INJECTION)
+target_link_libraries(cfs_cleanup_test PRIVATE cfs_greatest)
+
 if(CFS_HEADER_ONLY)
     target_link_libraries(cfs_test PRIVATE cfs::cfs)
+    target_link_libraries(cfs_cleanup_test PRIVATE cfs::cfs)
     if(TARGET cfs_coverage_flags)
         target_link_libraries(cfs_test PRIVATE cfs_coverage_flags)
+        target_link_libraries(cfs_cleanup_test PRIVATE cfs_coverage_flags)
     endif()
 else()
     # Dedicated fault-injected library target (named without "test" so Valgrind
@@ -65,6 +73,7 @@ else()
         target_link_options(cfs_fi PUBLIC $<TARGET_PROPERTY:cfs_coverage_flags,INTERFACE_LINK_OPTIONS>)
     endif()
     target_link_libraries(cfs_test PRIVATE cfs_fi)
+    target_link_libraries(cfs_cleanup_test PRIVATE cfs_fi)
 endif()
 
 if(TARGET cfs_coverage_flags)
@@ -75,6 +84,10 @@ if(TARGET cfs_coverage_flags)
         "endif()\n"
     )
     add_custom_command(TARGET cfs_test POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_BINARY_DIR}/clean_gcda.cmake"
+        VERBATIM
+    )
+    add_custom_command(TARGET cfs_cleanup_test POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_BINARY_DIR}/clean_gcda.cmake"
         VERBATIM
     )

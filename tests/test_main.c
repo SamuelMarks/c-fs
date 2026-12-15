@@ -2036,8 +2036,10 @@ TEST missing_lines_coverage(void) {
 #else
     f = fopen("test_rem.txt", "w");
 #endif
-    if (f)
+    if (f) {
       fclose(f);
+      f = NULL;
+    }
     ASSERT_EQ(cfs_errc_success, cfs_path_init_str(&p, CFS_STR("test_rem.txt")));
     ASSERT_EQ(cfs_errc_success, cfs_remove(&p, NULL));
     cfs_path_destroy(&p);
@@ -2056,8 +2058,9 @@ TEST missing_lines_coverage(void) {
 
   ASSERT_EQ(cfs_errc_success, cfs_path_init_str(&p, CFS_STR(".")));
   g_cfs_malloc_fail = 1;
-  ASSERT_EQ(cfs_errc_not_enough_memory,
-            cfs_dir_itr_init_async((cfs_runtime_t *)1, &p, NULL, NULL));
+  ASSERT_EQ(
+      cfs_errc_not_enough_memory,
+      cfs_dir_itr_init_async((cfs_runtime_t *)(void *)&p, &p, NULL, NULL));
   g_cfs_malloc_fail = 0;
   cfs_path_destroy(&p);
 
@@ -2601,6 +2604,7 @@ TEST additional_percolation_oom_coverage(void) {
   if (f) {
     fwrite("abcde", 1, 5, f);
     fclose(f);
+    f = NULL;
   }
   cfg.mode = cfs_modality_sync;
   cfg.thread_pool_size = 0;
@@ -2728,8 +2732,10 @@ TEST additional_percolation_oom_coverage(void) {
 #else
   f = fopen("tzerocov.txt", "wb");
 #endif
-  if (f)
+  if (f) {
     fclose(f);
+    f = NULL;
+  }
   ASSERT_EQ(cfs_errc_success, cfs_path_init_str(&p, CFS_STR("tzerocov.txt")));
   ASSERT_EQ(cfs_errc_success, cfs_is_empty_path(&p, &b, &ec));
   ASSERT_EQ(cfs_true, b);
@@ -2762,8 +2768,10 @@ TEST additional_percolation_oom_coverage(void) {
 #else
     f = fopen("trmoomdr/item_with_very_long_filename_for_realloc.txt", "wb");
 #endif
-    if (f)
+    if (f) {
       fclose(f);
+      f = NULL;
+    }
     g_cfs_malloc_fail = 1;
     ASSERT_EQ(cfs_errc_not_enough_memory, cfs_remove_all(&p, &sz, &ec));
 #if !defined(CFS_OS_WINDOWS)
@@ -2790,8 +2798,10 @@ TEST additional_percolation_oom_coverage(void) {
 #else
   f = fopen("test_cs_src.txt", "wb");
 #endif
-  if (f)
+  if (f) {
     fclose(f);
+    f = NULL;
+  }
   ASSERT_EQ(cfs_errc_success,
             cfs_path_init_str(&p, CFS_STR("test_cs_src.txt")));
   ASSERT_EQ(cfs_errc_success,

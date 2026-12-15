@@ -75,6 +75,10 @@ extern CFS_API_FWD int g_cfs_spawn_fail;
 extern CFS_API_FWD int g_cfs_waitpid_fail;
 /** @brief Flag to simulate `fwrite` failure. */
 extern CFS_API_FWD int g_cfs_fwrite_fail;
+/** @brief Flag to simulate `ferror` failure. */
+extern CFS_API_FWD int g_cfs_ferror_fail;
+/** @brief Countdown flag to simulate `fclose` failure. */
+extern CFS_API_FWD int g_cfs_fclose_fail;
 
 /** \brief Internal Macro malloc */
 #define malloc(s) ((g_cfs_malloc_fail > 0 && --g_cfs_malloc_fail == 0) ? NULL : malloc(s))
@@ -96,6 +100,30 @@ extern CFS_API_FWD int g_cfs_fwrite_fail;
 #define read(fd, b, n) ((g_cfs_rw_fail > 0 && --g_cfs_rw_fail == 0) ? (ssize_t)-1 : read((fd), (b), (n)))
 /** @brief Internal Macro fwrite */
 #define fwrite(p, s, n, f) (g_cfs_fwrite_fail ? (size_t)0 : fwrite((p), (s), (n), (f)))
+#ifdef ferror
+#undef ferror
+#endif
+/** @brief Internal Macro ferror */
+#define ferror(f) (g_cfs_ferror_fail ? 1 : ferror(f))
+#ifdef fclose
+#undef fclose
+#endif
+/**
+ * @brief Fault-injecting wrapper around `fclose` that closes the stream and
+ * optionally simulates a one-shot flush/close error.
+ * @param f Stream to close.
+ * @return `EOF` when `g_cfs_fclose_fail` is non-zero, otherwise `fclose(f)`.
+ */
+static int cfs_fi_fclose(FILE *f) {
+  int rc = fclose(f);
+  if (g_cfs_fclose_fail) {
+    g_cfs_fclose_fail = 0;
+    return EOF;
+  }
+  return rc;
+}
+/** @brief Internal Macro fclose */
+#define fclose(f) cfs_fi_fclose(f)
 #if !defined(__EMSCRIPTEN__)
 /** @brief Internal Macro posix_spawn */
 #define posix_spawn(p, path, fa, sa, av, ev) (g_cfs_spawn_fail ? 2 : posix_spawn((p), (path), (fa), (sa), (av), (ev)))
@@ -142,6 +170,10 @@ CFS_API int g_cfs_spawn_fail = 0;
 CFS_API int g_cfs_waitpid_fail = 0;
 /** @brief Global flag to simulate fwrite failure in tests. */
 CFS_API int g_cfs_fwrite_fail = 0;
+/** @brief Global flag to simulate ferror failure in tests. */
+CFS_API int g_cfs_ferror_fail = 0;
+/** @brief Global flag to simulate fclose failure in tests. */
+CFS_API int g_cfs_fclose_fail = 0;
 #endif /* CFS_ENABLE_FAULT_INJECTION */
 
 /**

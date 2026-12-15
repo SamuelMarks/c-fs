@@ -28,16 +28,22 @@ int main(void) {
   mock_foreign_err_t ferr = MOCK_FOREIGN_OK;
   cfs_path p;
   cfs_bool empty = cfs_true;
+  int exit_code = 0;
 
+  cfs_path_init(&p);
   probe.value = cfs_path_init_str(&p, CFS_STR("cxx_interop"));
   if (probe.value != cfs_errc_success) {
-    return 1;
+    exit_code = 1;
+    goto cleanup;
   }
   probe.value = cfs_path_is_empty(&p, &empty);
-  cfs_path_destroy(&p);
   if (probe.value != cfs_errc_success || empty != cfs_false ||
       ferr != MOCK_FOREIGN_OK) {
-    return 2;
+    exit_code = 2;
+    goto cleanup;
   }
-  return 0;
+
+cleanup:
+  cfs_path_destroy(&p);
+  return exit_code;
 }
