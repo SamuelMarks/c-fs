@@ -17,11 +17,14 @@ def get_color(pct):
 
 
 def get_doc_coverage():
-    headers = [
-        "include/cfs/cfs.h",
-        "include/cfs/log.h",
-        "include/cfs/no_discard.h",
-    ]
+    headers = []
+    for root_dir in ("include", "src"):
+        if not os.path.isdir(root_dir):
+            continue
+        for dp, _, files in os.walk(root_dir):
+            for fname in sorted(files):
+                if fname.endswith(".h"):
+                    headers.append(os.path.join(dp, fname))
     total = 0
     documented = 0
     try:
@@ -31,8 +34,10 @@ def get_doc_coverage():
             with open(hdr, "r", encoding="utf-8") as f:
                 lines = [line.strip() for line in f.readlines()]
             for i, line in enumerate(lines):
-                if line.startswith("CFS_API ") or line.startswith(
-                    "CFS_NO_DISCARD CFS_API "
+                if (
+                    line.startswith("CFS_API ")
+                    or line.startswith("CFS_NO_DISCARD CFS_API ")
+                    or line.startswith("CFS_INTERNAL ")
                 ):
                     total += 1
                     j = i - 1
@@ -58,12 +63,14 @@ def get_test_coverage():
             "..",
             ".",
             "-f",
-            r".*/cfs\.h$",
+            r".*/include/cfs/.*\.h$",
             "-f",
-            r".*/cfs\.c$",
+            r".*/src/.*\.[ch]$",
             "--gcov-ignore-parse-errors=all",
             "--print-summary",
         ]
+        if os.environ.get("GCOV"):
+            cmd.extend(["--gcov-executable", os.environ["GCOV"]])
         res = subprocess.run(cmd, cwd="build_gcc", capture_output=True, text=True)
         if res.returncode != 0:
             print("gcovr failed:\n" + res.stderr)

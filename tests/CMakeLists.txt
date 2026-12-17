@@ -27,7 +27,8 @@ function(cfs_add_test_executable target_name)
     target_include_directories(${target_name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 
     if(CFS_HEADER_ONLY)
-        target_sources(${target_name} PRIVATE "${PROJECT_SOURCE_DIR}/src/cfs.c")
+        target_sources(${target_name} PRIVATE ${CFS_SOURCES})
+        target_include_directories(${target_name} PRIVATE "${PROJECT_SOURCE_DIR}/src")
     endif()
 
     if(EMSCRIPTEN)
@@ -43,6 +44,10 @@ endfunction()
 
 cfs_add_test_executable(cfs_test
     test_main.c
+    test_core_ops.c
+    test_oom_edge.c
+    test_fs_parity.c
+    test_dir_async.c
     test_interop_predef.c
     test_interop_before.c
     test_interop_after.c

@@ -2,7 +2,7 @@
 
 This document outlines how to use the core features of `c-fs`. The library supports a flexible set of build modes including header-only integration, linking as a static library, or compiling as a shared DLL/SO/DYLIB library depending on your project needs.
 
-For manual header-only usage (without compiling `src/cfs.c`), keep the `include/cfs/` directory (`cfs.h`, `log.h`, and `no_discard.h`) on your include path and define `CFS_IMPLEMENTATION` in *exactly one* C translation unit before including `cfs/cfs.h` *(note: if `DEBUG` is defined, `cfs_log_debug` in `src/cfs.c` is also referenced)*.
+For single-translation-unit amalgamation usage (without linking the compiled `cfs` library), keep both `include/` and `src/` present in your checkout and define `CFS_IMPLEMENTATION` in *exactly one* C translation unit before including `cfs/cfs.h`.
 
 ## 1. Path Construction and Manipulation
 

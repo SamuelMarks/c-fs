@@ -326,6 +326,11 @@ function(cfs_configure_library target_name)
     target_include_directories(${target_name} ${_pub}
         "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
     )
+    if(NOT _target_type STREQUAL "INTERFACE_LIBRARY")
+        target_include_directories(${target_name} PRIVATE
+            "${PROJECT_SOURCE_DIR}/src"
+        )
+    endif()
 
     if(_target_type STREQUAL "SHARED_LIBRARY")
         target_compile_definitions(${target_name}
@@ -365,11 +370,22 @@ function(cfs_configure_library target_name)
     endif()
 endfunction()
 
+set(CFS_SOURCES
+    "${PROJECT_SOURCE_DIR}/src/cfs.c"
+    "${PROJECT_SOURCE_DIR}/src/cfs_path.c"
+    "${PROJECT_SOURCE_DIR}/src/cfs_path_lex.c"
+    "${PROJECT_SOURCE_DIR}/src/cfs_fs_status.c"
+    "${PROJECT_SOURCE_DIR}/src/cfs_fs_ops.c"
+    "${PROJECT_SOURCE_DIR}/src/cfs_dir.c"
+    "${PROJECT_SOURCE_DIR}/src/cfs_runtime.c"
+    "${PROJECT_SOURCE_DIR}/src/cfs_ipc.c"
+)
+
 function(cfs_add_compiled_library target_name)
     if(CFS_BUILD_SHARED)
-        add_library(${target_name} SHARED "${PROJECT_SOURCE_DIR}/src/cfs.c")
+        add_library(${target_name} SHARED ${CFS_SOURCES})
     else()
-        add_library(${target_name} STATIC "${PROJECT_SOURCE_DIR}/src/cfs.c")
+        add_library(${target_name} STATIC ${CFS_SOURCES})
     endif()
     cfs_configure_library(${target_name})
 endfunction()

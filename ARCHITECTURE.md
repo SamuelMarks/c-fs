@@ -4,12 +4,18 @@ The `c-fs` project marries the ergonomics of C++17 `<filesystem>` with the rigor
 
 ## Header & Compilation Layout
 
-Public declarations and header-only implementation blocks live under `include/cfs/`:
+Public declarations live under `include/cfs/` and modular implementation translation units live under `src/` (with every `.h` and `.c` file strictly under 2,000 lines):
 
-*   `include/cfs/cfs.h`: Primary public API and `CFS_IMPLEMENTATION`-guarded implementation body.
-*   `include/cfs/no_discard.h`: Namespaced `CFS_NO_DISCARD`, `CFS_NO_DISCARD_TYPE`, and `CFS_NO_DISCARD_TYPEDEF` attributes (`[[nodiscard]]`, `__attribute__((warn_unused_result))`, MSVC SAL `_Check_return_`, `<sal.h>` included outside `extern "C"`), plus `#ifndef NO_DISCARD*` fallbacks so `c-fs` coexists cleanly alongside sibling C libraries regardless of include order.
+*   `include/cfs/cfs.h`: Umbrella public API header re-exporting all modular headers (and supporting single-translation-unit amalgamation when `CFS_IMPLEMENTATION` is defined).
+*   `include/cfs/cfs_platform.h`: Platform/compiler detection, visibility/inline/TLS/LTO macros, core types (`cfs_char_t`, `cfs_bool`, `cfs_size_t`, `cfs_uintmax_t`, `cfs_file_time_type`), format specifiers, `cfs_errc`, and memory allocator APIs.
+*   `include/cfs/cfs_string_error.h`: `_MSC_VER`-guarded Safe CRT macros, checked string helpers, UTF-8/UTF-16 and multibyte/wide conversions, and `cfs_error_code` translation APIs.
+*   `include/cfs/cfs_path.h`: `cfs_path`, component `cfs_path_iterator`, path building, decomposition, modifiers, observers, and lexical path operations.
+*   `include/cfs/cfs_fs.h`: Filesystem status, type predicates, canonical/relative resolution, creation, copy, permissions, resizing, space, and timestamps.
+*   `include/cfs/cfs_dir.h`: `cfs_directory_entry` caching/observers, `cfs_directory_iterator`, and stack-based `cfs_recursive_directory_iterator`.
+*   `include/cfs/cfs_runtime.h`: `cfs_runtime_t` execution modalities, async filesystem wrappers, sandbox config, IPC pipes, wire serialization, processes, shared memory, named semaphores, and cooperative greenthreads.
+*   `include/cfs/no_discard.h`: Namespaced `CFS_NO_DISCARD`, `CFS_NO_DISCARD_TYPE`, and `CFS_NO_DISCARD_TYPEDEF` attributes (`[[nodiscard]]`, `__attribute__((warn_unused_result))`, MSVC SAL `_Check_return_`, `<sal.h>` included outside `extern "C"`), plus `#ifndef NO_DISCARD*` fallbacks.
 *   `include/cfs/log.h`: Internal `LOG_DEBUG` / `cfs_log_debug` diagnostics interface.
-*   `src/cfs.c`: Compiled library translation unit defining `CFS_IMPLEMENTATION`, `cfs_log_debug`, and optional `CFS_ENABLE_FAULT_INJECTION` test hooks.
+*   `src/cfs_internal.h` & `src/cfs*.c`: Modular compiled translation units (`cfs.c`, `cfs_path.c`, `cfs_path_lex.c`, `cfs_fs_status.c`, `cfs_fs_ops.c`, `cfs_dir.c`, `cfs_runtime.c`, `cfs_ipc.c`) and optional `CFS_ENABLE_FAULT_INJECTION` test hooks.
 
 Within `cfs.h`, declarations and `#ifdef CFS_IMPLEMENTATION` definitions are organized into logical phases:
 

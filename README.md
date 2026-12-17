@@ -16,7 +16,7 @@ Beyond standard filesystem operations, `c-fs` introduces asynchronous scheduling
 - **Zero External Dependencies:** Depends solely on the host OS native API (`_wstat64`, `CreateFileW`, `FindFirstFileW`, `stat`, `dirent`, etc.) and the C standard library.
 - **Strict C89 Compliance:** Compiles gracefully on legacy compilers without requiring C99/C11 features. Tested rigorously on MSVC 2005.
 - **Dynamic Strings & Safe CRT:** Completely safe dynamic memory management strictly wrapping OS path limits. Avoids fixed `MAX_PATH` buffers. On MSVC, automatically leverages Safe CRT functions (e.g., `wcscpy_s`) while elegantly falling back to standard string manipulation on GCC/Clang.
-- **Header-Only Capable:** Drop in the `include/cfs/` header directory (`cfs.h`, `log.h`, `no_discard.h`) for header-only integration via `CFS_IMPLEMENTATION`, or build as a static/shared library.
+- **Modular & Amalgamation Capable:** Cleanly partitioned into semantically focused sub-2000-line headers (`include/cfs/cfs_*.h`) and translation units (`src/cfs*.c`), with `include/cfs/cfs.h` serving as both the umbrella header and optional `CFS_IMPLEMENTATION` single-TU amalgamation entrypoint.
 - **C++17 Behavioral Mapping:** Functions meticulously map to the expected behavioral quirks and boundary cases of C++'s `<filesystem>`, returning `CFS_NO_DISCARD`-annotated `cfs_errc` status codes.
 - **Wide Character Support:** Native toggleable integration seamlessly utilizing wide character API layers strictly on Windows, bypassing legacy ANSI codepage conversion loss.
 - **Flexible Build Options:** Choose between a static library, a shared library (`.dll`/`.so`/`.dylib`), or a header-only `INTERFACE` target to suit your project's architecture.
@@ -92,7 +92,7 @@ The library relies heavily on platform detection macros to switch between backen
 
 ## Integration
 
-`c-fs` follows the `stb`-style implementation macro pattern when used without building `src/cfs.c`. Ensure `include/` (containing `cfs/cfs.h`, `cfs/log.h`, and `cfs/no_discard.h`) is on your include path, and in exactly *one* C file define `CFS_IMPLEMENTATION` before including `cfs/cfs.h` *(note: if compiling with `DEBUG` defined, also compile `src/cfs.c` or provide `cfs_log_debug`)*:
+`c-fs` builds out-of-the-box via CMake (`Static`, `Shared`, or `CFS_HEADER_ONLY` `INTERFACE` targets compiling `src/cfs*.c`) and also supports the `stb`-style `CFS_IMPLEMENTATION` amalgamation pattern when checked out in-tree. Ensure `include/` and `src/` are present, and in *exactly one* C translation unit define `CFS_IMPLEMENTATION` before including `cfs/cfs.h`:
 
 ```c
 /* In exactly ONE source file: */
